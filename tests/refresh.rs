@@ -9,7 +9,7 @@ use common::*;
 
 const NOW: i64 = 1_797_170_400;
 const PAUSED: &str =
-    "Claude reads are paused: the last one was not free. Restart AI Quota to try again.";
+    "Claude reads are paused: the last one was not free. Restart Tada to try again.";
 
 #[test]
 fn which_triggers_refresh() {
@@ -244,7 +244,7 @@ fn probes_run_in_an_empty_folder_of_the_app() {
     f.claude(&format!("/bin/pwd -P > {}\n/bin/ls -A > {}", f.p("cwd"), f.p("ls")));
     refresh(&mut f.refresher(), Trigger::Launch, &mut Vec::new());
     let cwd = fs::read_to_string(f.h.path().join("cwd")).unwrap();
-    let app = f.h.path().join("Library/Application Support/AI Quota");
+    let app = f.h.path().join("Library/Application Support/Tada");
     assert!(cwd.trim_end().starts_with(app.to_str().unwrap()), "{cwd}");
     assert_eq!(fs::read_to_string(f.h.path().join("ls")).unwrap(), "");
 }

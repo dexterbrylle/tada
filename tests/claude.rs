@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 const NOW: i64 = 1_797_170_400; // 2026-12-13T14:00:00Z
 const PAUSED: &str =
-    "Claude reads are paused: the last one was not free. Restart AI Quota to try again.";
+    "Claude reads are paused: the last one was not free. Restart Tada to try again.";
 
 const REAL: &[u8] = include_bytes!("fixtures/claude.json");
 const NOT_FREE: &[u8] = include_bytes!("fixtures/claude-not-free.json");
