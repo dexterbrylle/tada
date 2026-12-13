@@ -26,7 +26,7 @@ use objc2_foundation::{NSNotification, NSRunLoop, NSRunLoopCommonModes, NSString
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
 use crate::icon::{self, Slot};
-use crate::menu::{self, MenuContent};
+use crate::menu::{self, MenuContent, Part};
 use crate::model::{self, Row, Vendor};
 use crate::probe::{self, Cancellation};
 use crate::refresh::{self, Event, Refresher, Trigger};
@@ -81,6 +81,18 @@ fn with_state(action: impl FnOnce(&mut State, MainThreadMarker) + 'static) {
     }
 }
 
+pub(crate) fn disclose(part: Part) {
+    // Both mouse and VoiceOver callbacks can arrive inside AppKit tracking.
+    on_main(move || {
+        with_state(move |state, mtm| {
+            if state.open {
+                state.content.disclose(part);
+                state.update_menu(mtm, SystemTime::now());
+            }
+        });
+    });
+}
+
 fn drain_actions() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -130,7 +142,6 @@ define_class!(
                     if state.open {
                         state.sync_login();
                         state.redraw(mtm);
-                        state.sync_spinner();
                         state.trigger(Trigger::MenuOpened);
                     }
                 });
@@ -141,7 +152,6 @@ define_class!(
         fn menu_did_close(&self, _: &NSMenu) {
             with_state(|state, mtm| {
                 state.open = false;
-                state.sync_spinner();
                 state.update_menu(mtm, SystemTime::now());
                 state.content.clear_hover();
             });
@@ -301,10 +311,15 @@ impl State {
         let spinner = if self.open { self.probing } else { None };
         self.content
             .update(mtm, &self.menu, &self.rows, now, spinner);
+        self.sync_spinner();
     }
 
     fn sync_spinner(&mut self) {
-        if self.open && self.probing.is_some() {
+        if self.open
+            && self
+                .probing
+                .is_some_and(|vendor| self.content.shows_detail(vendor))
+        {
             if self.spinner_timer.is_none() {
                 self.spinner_timer = Some(common_timer(0.09, true, |_| {
                     with_state(|state, _| {
@@ -325,7 +340,6 @@ impl State {
             match event {
                 Event::Started(vendor) => {
                     self.probing = Some(vendor);
-                    self.sync_spinner();
                     if self.open {
                         self.update_menu(mtm, SystemTime::now());
                     }
@@ -341,7 +355,6 @@ impl State {
                 }
                 Event::Finished(..) => {
                     self.probing = None;
-                    self.sync_spinner();
                 }
                 Event::Detected(_) => {}
             }

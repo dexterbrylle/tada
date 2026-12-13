@@ -8,11 +8,12 @@ use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, M
 use objc2_app_kit::*;
 use objc2_foundation::{
     NSAffineTransform, NSArray, NSAttributedString, NSDictionary, NSMutableAttributedString,
-    NSPoint, NSRect, NSSize, NSString,
+    NSPoint, NSPointInRect, NSRect, NSSize, NSString,
 };
 
 use crate::icon::{self, Slot};
-use crate::model::{self, ProbeError, Quota, Reset, Row, Vendor, Window};
+use crate::model::{self, Disclosure, Pool, ProbeError, Quota, Reset, Row, Vendor, Window};
+use crate::palette::{self, Meter, Rgb, BAR_ALPHA, FAILED_ALPHA, ORB_ALPHA};
 use crate::timefmt;
 
 const WIDTH: f64 = 336.0;
@@ -20,9 +21,12 @@ const INSET: f64 = 16.0;
 const INNER: f64 = 304.0;
 const GAUGE_VALUE_TOP: f64 = 8.0 + 44.0 + 6.0;
 const GAUGE_VALUE_HEIGHT: f64 = 16.0;
-const GAUGE_CAPTION_TOP: f64 = GAUGE_VALUE_TOP + GAUGE_VALUE_HEIGHT + 2.0;
-const GAUGE_CAPTION_HEIGHT: f64 = 15.0;
+const GAUGE_NAME_TOP: f64 = GAUGE_VALUE_TOP + GAUGE_VALUE_HEIGHT + 2.0;
+const GAUGE_NAME_HEIGHT: f64 = 15.0;
+const GAUGE_CAPTION_TOP: f64 = GAUGE_NAME_TOP + GAUGE_NAME_HEIGHT + 1.0;
+const GAUGE_CAPTION_HEIGHT: f64 = 13.0;
 const GAUGE_HEIGHT: f64 = GAUGE_CAPTION_TOP + GAUGE_CAPTION_HEIGHT + 11.0;
+const TOGGLE_HEIGHT: f64 = 28.0;
 const EMPTY_BODY: &str =
     "Install and sign in to Claude, Codex, Antigravity or Pi, then choose Refresh.";
 
@@ -53,7 +57,7 @@ pub fn value_text(pct: u8) -> String {
 /// The interaction state a menu preview must show.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Preview {
-    pub disclosure: model::Disclosure,
+    pub disclosure: Disclosure,
     pub hovered: Option<Vendor>,
     pub toggle_hovered: bool,
 }
@@ -74,15 +78,48 @@ pub fn preview_layout(
     now: SystemTime,
     preview: &Preview,
 ) -> (NSSize, Vec<(Part, NSRect)>) {
-    let _ = (rows, now, preview);
-    todo!()
+    let (size, parts) = preview_content(rows, now, preview.disclosure);
+    (
+        size,
+        parts
+            .into_iter()
+            .map(|(part, frame, _)| (part, frame))
+            .collect(),
+    )
 }
 
 /// Draws the same content as the live menu, with no background. Works on any
 /// thread, like [`icon::image`].
 pub fn preview(rows: &[Row], now: SystemTime, preview: &Preview) -> Retained<NSImage> {
-    let _ = (rows, now, preview);
-    todo!()
+    let (size, parts) = preview_content(rows, now, preview.disclosure);
+    let state = *preview;
+    let draw = block2::RcBlock::new(move |_: NSRect| {
+        autoreleasepool(|_| {
+            let dark = dark_appearance();
+            for (part, frame, content) in &parts {
+                let frame = from_top(*frame, size.height);
+                NSGraphicsContext::saveGraphicsState_class();
+                let translation = NSAffineTransform::transform();
+                translation.translateXBy_yBy(frame.origin.x, frame.origin.y);
+                translation.concat();
+                content.draw_background(*part, frame.size.width, state, dark);
+                content.draw_foreground();
+                NSGraphicsContext::restoreGraphicsState_class();
+            }
+            if matches!(parts.first(), Some((Part::Column(_), _, _))) {
+                NSGraphicsContext::saveGraphicsState_class();
+                let translation = NSAffineTransform::transform();
+                translation.translateXBy_yBy(0.0, size.height - GAUGE_HEIGHT);
+                translation.concat();
+                draw_divider();
+                NSGraphicsContext::restoreGraphicsState_class();
+            }
+        });
+        true.into()
+    });
+    let image = NSImage::imageWithSize_flipped_drawingHandler(size, false, &draw);
+    image.setCacheMode(NSImageCacheMode::Never);
+    image
 }
 
 pub(crate) fn unix_seconds(time: SystemTime) -> i64 {
@@ -103,7 +140,7 @@ enum Ink {
     Primary,
     Secondary,
     Tertiary,
-    Orange,
+    Red,
 }
 
 impl Ink {
@@ -112,13 +149,13 @@ impl Ink {
             Self::Primary => NSColor::labelColor(),
             Self::Secondary => NSColor::secondaryLabelColor(),
             Self::Tertiary => NSColor::tertiaryLabelColor(),
-            Self::Orange => NSColor::systemOrangeColor(),
+            Self::Red => NSColor::systemRedColor(),
         }
     }
 
     fn quota(pct: u8) -> Self {
         if model::is_low_pct(pct) {
-            Self::Orange
+            Self::Red
         } else {
             Self::Primary
         }
@@ -345,7 +382,25 @@ fn cap_rim(frame: NSRect, radius: f64, edge: f64, sign: f64, color: &NSColor) {
     path.fill();
 }
 
-fn well(frame: NSRect, radius: f64, portion: NSRect, ink: Ink, alpha: f64) {
+fn dark_appearance() -> bool {
+    let names = NSArray::from_slice(&[unsafe { NSAppearanceNameDarkAqua }, unsafe {
+        NSAppearanceNameAqua
+    }]);
+    NSAppearance::currentDrawingAppearance()
+        .bestMatchFromAppearancesWithNames(&names)
+        .is_some_and(|name| &*name == unsafe { NSAppearanceNameDarkAqua })
+}
+
+fn srgb(Rgb(r, g, b): Rgb, alpha: f64) -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(
+        f64::from(r) / 255.0,
+        f64::from(g) / 255.0,
+        f64::from(b) / 255.0,
+        alpha,
+    )
+}
+
+fn well(frame: NSRect, radius: f64, draw_fill: impl FnOnce()) {
     let outline = capsule(frame, radius);
     NSGraphicsContext::saveGraphicsState_class();
     outline.addClip();
@@ -376,31 +431,148 @@ fn well(frame: NSRect, radius: f64, portion: NSRect, ink: Ink, alpha: f64) {
         }
     }
 
-    if portion.size.width > 0.0 && portion.size.height > 0.0 {
-        let opacity = if matches!(ink, Ink::Primary) {
-            0.92
-        } else {
-            1.0
-        };
-        fill(
-            portion,
-            radius,
-            &ink.color().colorWithAlphaComponent(opacity * alpha),
-        );
-    }
+    draw_fill();
     NSGraphicsContext::restoreGraphicsState_class();
+}
+
+fn liquid(
+    frame: NSRect,
+    radius: f64,
+    pct: u8,
+    vendor: Vendor,
+    meter: Meter<'_>,
+    dark: bool,
+    alpha: f64,
+) {
+    if pct == 0 {
+        return;
+    }
+    if model::is_low_pct(pct) {
+        fill(
+            frame,
+            radius,
+            &NSColor::systemRedColor().colorWithAlphaComponent(alpha),
+        );
+        return;
+    }
+    let stops = palette::fill_stops(vendor, meter, dark);
+    let alpha = BAR_ALPHA * alpha;
+    if let [(_, color)] = stops.as_slice() {
+        fill(frame, radius, &srgb(*color, alpha));
+        return;
+    }
+    let (locations, colors): (Vec<_>, Vec<_>) = stops
+        .into_iter()
+        .map(|(location, color)| (location, srgb(color, alpha)))
+        .unzip();
+    let colors = NSArray::from_retained_slice(&colors);
+    let gradient = unsafe {
+        NSGradient::initWithColors_atLocations_colorSpace(
+            NSGradient::alloc(),
+            &colors,
+            locations.as_ptr(),
+            &NSColorSpace::sRGBColorSpace(),
+        )
+    }
+    .expect("vendor palette defines valid gradient stops");
+    let angle = if meter == Meter::Gauge { 90.0 } else { 0.0 };
+    gradient.drawInBezierPath_angle(&capsule(frame, radius), angle);
+}
+
+fn capsule_frame(part: Part, width: f64, height: f64) -> Option<NSRect> {
+    let (x, y) = match part {
+        Part::Column(_) => (3.0, 3.0),
+        Part::Detail(_) => (6.0, 3.0),
+        Part::Toggle => (6.0, 2.0),
+        Part::Empty => return None,
+    };
+    Some(rect(x, y, width - 2.0 * x, height - 2.0 * y))
+}
+
+fn draw_capsule(part: Part, width: f64, height: f64, state: Preview, dark: bool) {
+    match part {
+        Part::Column(vendor) | Part::Detail(vendor) => {
+            let hovered = state.hovered == Some(vendor);
+            let selected =
+                matches!(part, Part::Column(_)) && state.disclosure == Disclosure::Single(vendor);
+            if hovered || selected {
+                let frame = capsule_frame(part, width, height).unwrap();
+                let path = capsule(frame, 8.0);
+                let tint = palette::accent(vendor, dark);
+                let (fill_alpha, border_alpha) = palette::capsule_alpha(dark, hovered && selected);
+                srgb(tint, fill_alpha).setFill();
+                path.fill();
+                // Clip the outer half of the stroke so it occupies one pixel inside.
+                NSGraphicsContext::saveGraphicsState_class();
+                path.addClip();
+                path.setLineWidth(2.0 * pixel_height());
+                srgb(tint, border_alpha).setStroke();
+                path.stroke();
+                NSGraphicsContext::restoreGraphicsState_class();
+            }
+        }
+        Part::Toggle if state.toggle_hovered => {
+            fill(
+                capsule_frame(part, width, height).unwrap(),
+                6.0,
+                &NSColor::labelColor().colorWithAlphaComponent(if dark { 0.08 } else { 0.06 }),
+            );
+        }
+        _ => {}
+    }
+}
+
+fn draw_divider() {
+    NSColor::separatorColor().setFill();
+    let mut line = align_to_pixels(rect(INSET, 0.0, INNER, pixel_height()));
+    if line.origin.y < -1e-6 {
+        // The nearest backing row would straddle the view's edge.
+        line.origin.y += line.size.height;
+    }
+    NSBezierPath::fillRect(line);
+}
+
+fn draw_chevron(expanded: bool) {
+    let path = NSBezierPath::bezierPath();
+    // The coordinates are bottom-left and account for the round end caps.
+    let (edge, point) = if expanded { (12.0, 16.0) } else { (16.0, 12.0) };
+    path.moveToPoint(NSPoint::new(310.7, edge));
+    path.lineToPoint(NSPoint::new(314.0, point));
+    path.lineToPoint(NSPoint::new(317.3, edge));
+    path.setLineWidth(1.4);
+    path.setLineCapStyle(NSLineCapStyle::Round);
+    path.setLineJoinStyle(NSLineJoinStyle::Round);
+    NSColor::tertiaryLabelColor().setStroke();
+    path.stroke();
 }
 
 #[derive(PartialEq)]
 enum Graphic {
-    Meter { top: f64, pct: u8, alpha: f64 },
-    Gauge { width: f64, slot: Slot, alpha: f64 },
+    Meter {
+        vendor: Vendor,
+        pool: Option<String>,
+        top: f64,
+        pct: u8,
+        alpha: f64,
+    },
+    Gauge {
+        vendor: Vendor,
+        width: f64,
+        slot: Slot,
+        alpha: f64,
+    },
 }
 
 impl Graphic {
-    fn draw(&self, height: f64) {
+    fn draw(&self, height: f64, state: Preview, dark: bool) {
         match *self {
-            Self::Meter { top, pct, alpha } => {
+            Self::Meter {
+                vendor,
+                ref pool,
+                top,
+                pct,
+                alpha,
+            } => {
                 let frame = align_to_pixels(from_top(rect(74.0, top + 7.0, 104.0, 6.0), height));
                 let portion = rect(
                     frame.origin.x,
@@ -408,29 +580,54 @@ impl Graphic {
                     104.0 * f64::from(pct.min(100)) / 100.0,
                     6.0,
                 );
-                well(frame, 3.0, portion, Ink::quota(pct), alpha);
+                well(frame, 3.0, || {
+                    liquid(
+                        portion,
+                        3.0,
+                        pct,
+                        vendor,
+                        Meter::Pool(pool.as_deref()),
+                        dark,
+                        alpha,
+                    )
+                });
             }
-            Self::Gauge { width, slot, alpha } => {
+            Self::Gauge {
+                vendor,
+                width,
+                slot,
+                alpha,
+            } => {
+                let focus = palette::gauge_alpha(vendor, state.hovered, state.disclosure);
+                let alpha = alpha * focus;
                 let center = width / 2.0;
                 let field = from_top(rect(center - 6.0, 8.0, 12.0, 44.0), height);
                 match slot {
-                    Slot::Bar(pct) => well(
-                        field,
-                        6.0,
-                        rect(field.origin.x, field.origin.y, 12.0, gauge_fill_height(pct)),
-                        Ink::quota(pct),
-                        alpha,
-                    ),
-                    Slot::Stub => fill(
-                        rect(field.origin.x, field.origin.y, 12.0, 9.0),
-                        4.5,
-                        &NSColor::tertiaryLabelColor(),
-                    ),
+                    Slot::Bar(pct) => well(field, 6.0, || {
+                        liquid(
+                            rect(field.origin.x, field.origin.y, 12.0, gauge_fill_height(pct)),
+                            6.0,
+                            pct,
+                            vendor,
+                            Meter::Gauge,
+                            dark,
+                            alpha,
+                        )
+                    }),
+                    Slot::Stub => {
+                        let color = NSColor::tertiaryLabelColor();
+                        fill(
+                            rect(field.origin.x, field.origin.y, 12.0, 9.0),
+                            4.5,
+                            &color.colorWithAlphaComponent(color.alphaComponent() * focus),
+                        );
+                    }
                     Slot::Dot => {
-                        Ink::Primary
-                            .color()
-                            .colorWithAlphaComponent(alpha)
-                            .setFill();
+                        let [(_, color)] = palette::fill_stops(vendor, Meter::Gauge, dark)[..]
+                        else {
+                            unreachable!("the prepaid vendor has a solid fill");
+                        };
+                        srgb(color, ORB_ALPHA * alpha).setFill();
                         NSBezierPath::bezierPathWithOvalInRect(from_top(
                             rect(center - 7.5, 22.5, 15.0, 15.0),
                             height,
@@ -438,15 +635,15 @@ impl Graphic {
                         .fill();
                     }
                     Slot::Ring => {
+                        let stroke = 2.5;
                         let ring = NSBezierPath::bezierPathWithOvalInRect(from_top(
-                            rect(center - 6.75, 23.25, 13.5, 13.5),
+                            rect(center - 6.25, 23.75, 12.5, 12.5),
                             height,
                         ));
-                        Ink::Orange
-                            .color()
+                        NSColor::systemRedColor()
                             .colorWithAlphaComponent(alpha)
                             .setStroke();
-                        ring.setLineWidth(2.5);
+                        ring.setLineWidth(stroke);
                         ring.stroke();
                     }
                 }
@@ -463,6 +660,7 @@ struct Content {
     tips: Vec<(NSRect, String)>,
     accessibility: String,
     divider: bool,
+    chevron: Option<bool>,
     spinner_top: Option<f64>,
 }
 
@@ -499,21 +697,22 @@ impl Content {
         )
     }
 
-    fn draw(&self) {
+    fn draw_background(&self, part: Part, width: f64, state: Preview, dark: bool) {
+        draw_capsule(part, width, self.height, state, dark);
         for graphic in &self.graphics {
-            graphic.draw(self.height);
+            graphic.draw(self.height, state, dark);
         }
+    }
+
+    fn draw_foreground(&self) {
         for text in &self.text {
             text.draw(self.height);
         }
+        if let Some(expanded) = self.chevron {
+            draw_chevron(expanded);
+        }
         if self.divider {
-            NSColor::separatorColor().setFill();
-            let mut line = align_to_pixels(rect(INSET, 0.0, INNER, pixel_height()));
-            if line.origin.y < -1e-6 {
-                // The nearest backing row would straddle the view's edge.
-                line.origin.y += line.size.height;
-            }
-            NSBezierPath::fillRect(line);
+            draw_divider();
         }
     }
 }
@@ -534,11 +733,20 @@ fn gauge(row: &Row, now: SystemTime, slot: Slot, width: f64) -> Content {
         Slot::Stub | Slot::Bar(0) => Ink::Tertiary,
         Slot::Bar(pct) => Ink::quota(pct),
         Slot::Dot => Ink::Primary,
-        Slot::Ring => Ink::Orange,
+        Slot::Ring => Ink::Red,
     };
-    let alpha = if row.error.is_some() { 0.46 } else { 1.0 };
+    let alpha = if row.error.is_some() {
+        FAILED_ALPHA
+    } else {
+        1.0
+    };
     let value_alpha = if slot == Slot::Stub { 1.0 } else { alpha };
-    content.graphics.push(Graphic::Gauge { width, slot, alpha });
+    content.graphics.push(Graphic::Gauge {
+        vendor: row.vendor,
+        width,
+        slot,
+        alpha,
+    });
     content.text(
         value,
         rect(0.0, GAUGE_VALUE_TOP, width, GAUGE_VALUE_HEIGHT),
@@ -547,15 +755,37 @@ fn gauge(row: &Row, now: SystemTime, slot: Slot, width: f64) -> Content {
     );
     content.text(
         row.vendor.name(),
-        rect(0.0, GAUGE_CAPTION_TOP, width, GAUGE_CAPTION_HEIGHT),
+        rect(0.0, GAUGE_NAME_TOP, width, GAUGE_NAME_HEIGHT),
         Style::prose(12.0, unsafe { NSFontWeightRegular }, Ink::Secondary),
         NSTextAlignment::Center,
     );
+    let caption = timefmt::gauge_caption(row, unix_seconds(now));
+    if !caption.is_empty() {
+        let ink = if row.error.is_some() {
+            Ink::Secondary
+        } else {
+            Ink::Tertiary
+        };
+        content.text(
+            caption,
+            rect(0.0, GAUGE_CAPTION_TOP, width, GAUGE_CAPTION_HEIGHT),
+            Style::digits(11.0, unsafe { NSFontWeightRegular }, ink),
+            NSTextAlignment::Center,
+        );
+    }
     content.accessibility = model::accessibility_label(std::slice::from_ref(row), now);
     content
 }
 
-fn window_row(content: &mut Content, window: &Window, top: f64, now: i64, alpha: f64) {
+fn window_row(
+    content: &mut Content,
+    vendor: Vendor,
+    pool: &Pool,
+    window: &Window,
+    top: f64,
+    now: i64,
+    alpha: f64,
+) {
     let regular = unsafe { NSFontWeightRegular };
     let medium = unsafe { NSFontWeightMedium };
     let label = window.label.text();
@@ -572,6 +802,8 @@ fn window_row(content: &mut Content, window: &Window, top: f64, now: i64, alpha:
         content.tips.push((label_frame, label.into()));
     }
     content.graphics.push(Graphic::Meter {
+        vendor,
+        pool: pool.name.clone(),
         top,
         pct: window.left_pct,
         alpha,
@@ -637,7 +869,11 @@ fn vendor_content(row: &Row, now: SystemTime, spinning: bool) -> Content {
         title_height,
         Style::prose(13.5, semibold, Ink::Primary),
     );
-    let alpha = if row.error.is_some() { 0.46 } else { 1.0 };
+    let alpha = if row.error.is_some() {
+        FAILED_ALPHA
+    } else {
+        1.0
+    };
     let mut top = 10.0 + title_height;
     match quota {
         Some(Quota::Pools {
@@ -658,7 +894,15 @@ fn vendor_content(row: &Row, now: SystemTime, spinning: bool) -> Content {
                     if index > 0 {
                         top += 2.0;
                     }
-                    window_row(&mut content, window, top, unix_seconds(now), alpha);
+                    window_row(
+                        &mut content,
+                        row.vendor,
+                        pool,
+                        window,
+                        top,
+                        unix_seconds(now),
+                        alpha,
+                    );
                     top += 20.0;
                 }
             }
@@ -677,7 +921,7 @@ fn vendor_content(row: &Row, now: SystemTime, spinning: bool) -> Content {
         }
         Some(Quota::Balance { cents, available }) => {
             let ink = if model::is_low_balance(*cents, *available) {
-                Ink::Orange
+                Ink::Red
             } else {
                 Ink::Primary
             };
@@ -759,29 +1003,81 @@ fn empty_content() -> Content {
     content
 }
 
-#[derive(Default)]
-struct Hover {
-    active: Cell<Option<Vendor>>,
-    views: RefCell<Vec<(Vendor, Weak<QuotaView>)>>,
+fn toggle_content(disclosure: Disclosure) -> Content {
+    let expanded = disclosure == Disclosure::All;
+    let title = if expanded {
+        "Hide details"
+    } else {
+        "Show details"
+    };
+    let mut content = Content {
+        height: TOGGLE_HEIGHT,
+        accessibility: title.into(),
+        divider: true,
+        chevron: Some(expanded),
+        ..Content::default()
+    };
+    content.prose(
+        title,
+        0.0,
+        TOGGLE_HEIGHT,
+        Style::prose(13.0, unsafe { NSFontWeightRegular }, Ink::Primary),
+    );
+    content
 }
 
-impl Hover {
-    fn set(&self, vendor: Option<Vendor>) {
-        let previous = self.active.replace(vendor);
-        if previous != vendor {
-            let mut redraw = Vec::new();
-            self.views.borrow_mut().retain(|(key, view)| {
-                let Some(view) = view.load() else {
-                    return false;
-                };
-                if Some(*key) == previous || Some(*key) == vendor {
-                    redraw.push(view);
-                }
-                true
+#[derive(Default)]
+struct Interaction {
+    active: Cell<Option<Part>>,
+    disclosure: Cell<Disclosure>,
+    views: RefCell<Vec<(Part, Weak<QuotaView>)>>,
+}
+
+impl Interaction {
+    fn preview(&self) -> Preview {
+        let active = self.active.get();
+        Preview {
+            disclosure: self.disclosure.get(),
+            hovered: match active {
+                Some(Part::Column(vendor) | Part::Detail(vendor)) => Some(vendor),
+                _ => None,
+            },
+            toggle_hovered: active == Some(Part::Toggle),
+        }
+    }
+
+    fn set_hover(&self, part: Option<Part>) {
+        let old = self.active.replace(part);
+        if old != part {
+            self.redraw(|candidate| {
+                matches!(candidate, Part::Column(_))
+                    || Some(candidate) == old
+                    || Some(candidate) == part
+                    || matches!(candidate, Part::Detail(v) if old == Some(Part::Column(v))
+                        || part == Some(Part::Column(v)))
             });
-            for view in redraw {
-                view.setNeedsDisplay(true);
+        }
+    }
+
+    fn clear_part(&self, part: Part) {
+        if self.active.get() == Some(part) {
+            self.set_hover(None);
+        }
+    }
+
+    fn redraw(&self, affected: impl Fn(Part) -> bool) {
+        let mut redraw = Vec::new();
+        self.views.borrow_mut().retain(|(part, view)| {
+            let Some(view) = view.load() else {
+                return false;
+            };
+            if affected(*part) {
+                redraw.push(view);
             }
+            true
+        });
+        for view in redraw {
+            view.setNeedsDisplay(true);
         }
     }
 }
@@ -804,11 +1100,45 @@ fn draw_spinner(y: f64, phase: u8) {
     }
 }
 
-struct ViewState {
+// Keep semantic text and dividers vibrant. The drawing surface beneath them
+// opts out so AppKit's vibrancy blend does not alter vendor sRGB colours.
+struct ForegroundState {
     content: RefCell<Rc<Content>>,
-    tips: RefCell<Vec<Retained<NSString>>>,
-    hover: Option<(Rc<Hover>, Vendor)>,
     spinner_phase: Cell<u8>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ForegroundState]
+    struct ForegroundView;
+
+    impl ForegroundView {
+        #[unsafe(method(allowsVibrancy))]
+        fn allows_vibrancy(&self) -> bool { true }
+
+        #[unsafe(method_id(hitTest:))]
+        fn hit_test(&self, _: NSPoint) -> Option<Retained<NSView>> { None }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _: NSRect) {
+            autoreleasepool(|_| {
+                let content = Rc::clone(&self.ivars().content.borrow());
+                content.draw_foreground();
+                if let Some(top) = content.spinner_top {
+                    draw_spinner(content.height - top, self.ivars().spinner_phase.get());
+                }
+            });
+        }
+    }
+);
+
+struct ViewState {
+    foreground: Retained<ForegroundView>,
+    tips: RefCell<Vec<Retained<NSString>>>,
+    part: Part,
+    interaction: Rc<Interaction>,
+    attached: Cell<bool>,
 }
 
 define_class!(
@@ -819,38 +1149,72 @@ define_class!(
 
     impl QuotaView {
         #[unsafe(method(allowsVibrancy))]
-        fn allows_vibrancy(&self) -> bool { true }
+        fn allows_vibrancy(&self) -> bool { false }
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _: NSRect) {
             autoreleasepool(|_| {
-            if let Some((hover, vendor)) = &self.ivars().hover {
-                if hover.active.get() == Some(*vendor) {
-                    fill(self.bounds(), 8.0, &NSColor::quaternaryLabelColor().colorWithAlphaComponent(0.3));
+                let state = self.ivars();
+                if state.part != Part::Empty {
+                    let content = Rc::clone(&state.foreground.ivars().content.borrow());
+                    content.draw_background(
+                        state.part, self.bounds().size.width, state.interaction.preview(), dark_appearance(),
+                    );
                 }
-            }
-            let content = Rc::clone(&self.ivars().content.borrow());
-            content.draw();
-            if let Some(top) = content.spinner_top {
-                draw_spinner(content.height - top, self.ivars().spinner_phase.get());
-            }
             });
         }
 
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, _: &NSEvent) {
-            if let Some((hover, vendor)) = &self.ivars().hover {
-                hover.set(Some(*vendor));
+            let state = self.ivars();
+            if state.attached.get() {
+                state.interaction.set_hover(Some(state.part));
             }
         }
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _: &NSEvent) {
-            if let Some((hover, vendor)) = &self.ivars().hover {
-                if hover.active.get() == Some(*vendor) {
-                    hover.set(None);
-                }
+            self.ivars().interaction.clear_part(self.ivars().part);
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            if !self.is_button() {
+                let _: () = unsafe { msg_send![super(self), mouseDown: event] };
             }
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            if self.is_button() {
+                let point = self.convertPoint_fromView(event.locationInWindow(), None);
+                if NSPointInRect(point, self.bounds()) {
+                    self.press();
+                }
+            } else {
+                let _: () = unsafe { msg_send![super(self), mouseUp: event] };
+            }
+        }
+
+        #[unsafe(method(accessibilityPerformPress))]
+        fn accessibility_perform_press(&self) -> bool {
+            self.press()
+        }
+
+        #[unsafe(method(isAccessibilitySelected))]
+        fn accessibility_selected(&self) -> bool {
+            self.selected()
+        }
+
+        #[unsafe(method_id(accessibilityHelp))]
+        fn accessibility_help(&self) -> Option<Retained<NSString>> {
+            matches!(self.ivars().part, Part::Column(_)).then(|| {
+                NSString::from_str(if self.selected() {
+                    "Press to hide this vendor’s details."
+                } else {
+                    "Press to show this vendor’s details."
+                })
+            })
         }
 
         #[unsafe(method_id(view:stringForToolTip:point:userData:))]
@@ -864,17 +1228,29 @@ impl QuotaView {
     fn new(
         mtm: MainThreadMarker,
         frame: NSRect,
-        hover: Option<(Rc<Hover>, Vendor)>,
+        part: Part,
+        interaction: Rc<Interaction>,
     ) -> Retained<Self> {
+        let foreground: Retained<ForegroundView> = unsafe {
+            msg_send![
+                super(ForegroundView::alloc(mtm).set_ivars(ForegroundState {
+                    content: RefCell::default(),
+                    spinner_phase: Cell::new(0),
+                })),
+                initWithFrame: rect(0.0, 0.0, frame.size.width, frame.size.height)
+            ]
+        };
         let state = ViewState {
-            content: RefCell::default(),
+            foreground,
             tips: RefCell::default(),
-            hover,
-            spinner_phase: Cell::new(0),
+            part,
+            interaction,
+            attached: Cell::new(false),
         };
         let view: Retained<Self> =
             unsafe { msg_send![super(Self::alloc(mtm).set_ivars(state)), initWithFrame: frame] };
-        if let Some((hover, vendor)) = &view.ivars().hover {
+        view.addSubview(&view.ivars().foreground);
+        if part != Part::Empty {
             let area = unsafe {
                 NSTrackingArea::initWithRect_options_owner_userInfo(
                     NSTrackingArea::alloc(),
@@ -887,55 +1263,181 @@ impl QuotaView {
                 )
             };
             view.addTrackingArea(&area);
-            let mut views = hover.views.borrow_mut();
+            let mut views = view.ivars().interaction.views.borrow_mut();
             views.retain(|(_, view)| view.load().is_some());
-            views.push((*vendor, Weak::new(&view)));
+            views.push((part, Weak::new(&view)));
         }
         view
     }
 
-    fn update(&self, content: Content, width: f64) {
-        if **self.ivars().content.borrow() == content {
-            return;
+    fn is_button(&self) -> bool {
+        matches!(self.ivars().part, Part::Column(_) | Part::Toggle)
+    }
+
+    fn selected(&self) -> bool {
+        let state = self.ivars();
+        matches!(state.part, Part::Column(v) if state.interaction.disclosure.get() == Disclosure::Single(v))
+    }
+
+    fn press(&self) -> bool {
+        if self.is_button() && self.ivars().attached.get() {
+            crate::app::disclose(self.ivars().part);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn set_attached(&self, attached: bool) {
+        let state = self.ivars();
+        state.attached.set(attached);
+        if !attached {
+            state.interaction.clear_part(state.part);
+        }
+    }
+
+    // Return whether AppKit needs to recalculate the item's menu height.
+    fn update(&self, content: Content, frame: NSRect) -> bool {
+        let state = self.ivars();
+        let old_frame = self.frame();
+        if old_frame != frame {
+            self.setFrame(frame);
+        }
+        let resized = old_frame.size != frame.size;
+        if resized {
+            state
+                .foreground
+                .setFrame(rect(0.0, 0.0, frame.size.width, frame.size.height));
+        }
+        let stored = &state.foreground.ivars().content;
+        let previous = Rc::clone(&stored.borrow());
+        if *previous == content && !resized {
+            return false;
         }
         let content = Rc::new(content);
-        self.ivars().content.replace(content.clone());
-        let size = NSSize::new(width, content.height);
-        if self.frame().size != size {
-            self.setFrameSize(size);
-        }
-        self.removeAllToolTips();
-        self.ivars().tips.replace(
-            content
-                .tips
-                .iter()
-                .map(|(_, tip)| NSString::from_str(tip))
-                .collect(),
-        );
-        for (index, (frame, _)) in content.tips.iter().enumerate() {
-            unsafe {
-                self.addToolTipRect_owner_userData(
-                    from_top(*frame, size.height),
-                    self,
-                    index as *mut c_void,
-                );
+        stored.replace(content.clone());
+        if previous.tips != content.tips || (resized && !content.tips.is_empty()) {
+            self.removeAllToolTips();
+            state.tips.replace(
+                content
+                    .tips
+                    .iter()
+                    .map(|(_, tip)| NSString::from_str(tip))
+                    .collect(),
+            );
+            for (index, (frame, _)) in content.tips.iter().enumerate() {
+                unsafe {
+                    self.addToolTipRect_owner_userData(
+                        from_top(*frame, content.height),
+                        self,
+                        index as *mut c_void,
+                    );
+                }
             }
         }
-        self.setAccessibilityElement(!content.accessibility.is_empty());
-        if !content.accessibility.is_empty() {
-            self.setAccessibilityRole(Some(unsafe { NSAccessibilityStaticTextRole }));
-            let label = NSString::from_str(&content.accessibility);
-            self.setAccessibilityLabel(Some(&label));
+        if previous.accessibility != content.accessibility {
+            self.setAccessibilityElement(!content.accessibility.is_empty());
+            if !content.accessibility.is_empty() {
+                let role = if self.is_button() {
+                    unsafe { NSAccessibilityButtonRole }
+                } else {
+                    unsafe { NSAccessibilityStaticTextRole }
+                };
+                self.setAccessibilityRole(Some(role));
+                let label = NSString::from_str(&content.accessibility);
+                self.setAccessibilityLabel(Some(&label));
+            }
         }
         self.setNeedsDisplay(true);
+        state.foreground.setNeedsDisplay(true);
+        resized
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Section {
     Gauge,
     Vendor(Vendor),
+    Toggle,
     Empty,
+}
+
+impl Section {
+    fn part(self) -> Part {
+        match self {
+            Self::Vendor(vendor) => Part::Detail(vendor),
+            Self::Toggle => Part::Toggle,
+            Self::Gauge | Self::Empty => Part::Empty,
+        }
+    }
+
+    fn content(
+        self,
+        rows: &[Row],
+        now: SystemTime,
+        disclosure: Disclosure,
+        busy: Option<Vendor>,
+    ) -> Content {
+        match self {
+            Self::Gauge => Content {
+                height: GAUGE_HEIGHT,
+                divider: true,
+                ..Content::default()
+            },
+            Self::Vendor(vendor) => vendor_content(
+                rows.iter().find(|row| row.vendor == vendor).unwrap(),
+                now,
+                busy == Some(vendor),
+            ),
+            Self::Toggle => toggle_content(disclosure),
+            Self::Empty => empty_content(),
+        }
+    }
+}
+
+fn sections(rows: &[Row], disclosure: Disclosure, has_gauges: bool) -> Vec<Section> {
+    if rows.is_empty() {
+        return vec![Section::Empty];
+    }
+    let mut sections = Vec::new();
+    if has_gauges {
+        sections.push(Section::Gauge);
+    }
+    sections.extend(
+        model::detail_vendors(rows, disclosure)
+            .into_iter()
+            .map(Section::Vendor),
+    );
+    sections.push(Section::Toggle);
+    sections
+}
+
+fn preview_content(
+    rows: &[Row],
+    now: SystemTime,
+    disclosure: Disclosure,
+) -> (NSSize, Vec<(Part, NSRect, Content)>) {
+    let gauges = visible_gauges(rows, now);
+    let mut parts = Vec::new();
+    let mut top = 0.0;
+    for section in sections(rows, disclosure, !gauges.is_empty()) {
+        if section == Section::Gauge {
+            for ((row, slot), (x, width)) in gauges.iter().zip(gauge_columns(gauges.len())) {
+                parts.push((
+                    Part::Column(row.vendor),
+                    rect(x, top, width, GAUGE_HEIGHT),
+                    gauge(row, now, *slot, width),
+                ));
+            }
+            top += GAUGE_HEIGHT;
+        } else {
+            let content = section.content(rows, now, disclosure, None);
+            let height = content.height;
+            parts.push((section.part(), rect(0.0, top, WIDTH, height), content));
+            top += height;
+        }
+    }
+    (NSSize::new(WIDTH, top), parts)
 }
 
 struct Item {
@@ -945,33 +1447,55 @@ struct Item {
 }
 
 pub(crate) struct MenuContent {
-    hover: Rc<Hover>,
+    interaction: Rc<Interaction>,
     items: Vec<Item>,
+    folded: Vec<Item>,
     columns: Vec<(Vendor, Retained<QuotaView>)>,
 }
 
 impl MenuContent {
     pub(crate) fn new() -> Self {
         Self {
-            hover: Rc::default(),
+            interaction: Rc::default(),
             items: Vec::new(),
+            folded: Vec::new(),
             columns: Vec::new(),
         }
     }
 
     pub(crate) fn clear_hover(&self) {
-        self.hover.set(None);
+        self.interaction.set_hover(None);
+    }
+
+    pub(crate) fn disclose(&self, part: Part) {
+        let current = self.interaction.disclosure.get();
+        let next = match part {
+            Part::Column(vendor) => current.toggle_vendor(vendor),
+            Part::Toggle => current.toggle_all(),
+            _ => return,
+        };
+        self.interaction.disclosure.set(next);
+        self.interaction
+            .redraw(|part| matches!(part, Part::Column(_)));
+    }
+
+    fn detail(&self, vendor: Vendor) -> Option<&QuotaView> {
+        self.items
+            .iter()
+            .find(|item| item.section == Section::Vendor(vendor))
+            .map(|item| &*item.view)
+    }
+
+    pub(crate) fn shows_detail(&self, vendor: Vendor) -> bool {
+        self.detail(vendor).is_some()
     }
 
     pub(crate) fn advance_spinner(&self, vendor: Vendor) {
-        if let Some(item) = self
-            .items
-            .iter()
-            .find(|item| item.section == Section::Vendor(vendor))
-        {
-            let phase = &item.view.ivars().spinner_phase;
+        if let Some(view) = self.detail(vendor) {
+            let foreground = &view.ivars().foreground;
+            let phase = &foreground.ivars().spinner_phase;
             phase.set((phase.get() + 1) % 8);
-            item.view.setNeedsDisplay(true);
+            foreground.setNeedsDisplay(true);
         }
     }
 
@@ -984,81 +1508,76 @@ impl MenuContent {
         busy: Option<Vendor>,
     ) {
         let gauges = visible_gauges(rows, now);
-        let mut sections = Vec::new();
-        if !gauges.is_empty() {
-            sections.push(Section::Gauge);
-        }
-        sections.extend(rows.iter().map(|row| Section::Vendor(row.vendor)));
-        if rows.is_empty() {
-            sections.push(Section::Empty);
-        }
-        self.items.retain(|item| {
-            if sections.contains(&item.section) {
-                true
+        let disclosure = self.interaction.disclosure.get();
+        let wanted = sections(rows, disclosure, !gauges.is_empty());
+        let has_vendor = |section| matches!(section, Section::Vendor(vendor) if rows.iter().any(|row| row.vendor == vendor));
+        let mut index = 0;
+        while index < self.items.len() {
+            if wanted.contains(&self.items[index].section) {
+                index += 1;
             } else {
-                if matches!(item.section, Section::Vendor(vendor) if self.hover.active.get() == Some(vendor)) {
-                    self.hover.set(None);
-                }
+                let item = self.items.remove(index);
+                item.view.set_attached(false);
                 menu.removeItem(&item.item);
-                false
+                if has_vendor(item.section) {
+                    self.folded.push(item);
+                }
             }
-        });
-        for (index, section) in sections.into_iter().enumerate() {
-            let new = self.items.get(index).map(|item| item.section) != Some(section);
-            if !new && matches!(section, Section::Gauge | Section::Empty) {
+        }
+        self.folded.retain(|item| has_vendor(item.section));
+
+        for (index, section) in wanted.into_iter().enumerate() {
+            let content = section.content(rows, now, disclosure, busy);
+            let frame = rect(0.0, 0.0, WIDTH, content.height);
+            if self
+                .items
+                .get(index)
+                .is_some_and(|item| item.section == section)
+            {
+                let item = &self.items[index];
+                // Notify AppKit of size changes to a custom item already in the
+                // menu. Insert/remove handles the height of folded items.
+                let mut frame = frame;
+                frame.origin = item.view.frame().origin;
+                if item.view.update(content, frame) {
+                    menu.itemChanged(&item.item);
+                }
                 continue;
             }
-            let content = match section {
-                Section::Gauge => Content {
-                    height: GAUGE_HEIGHT,
-                    divider: true,
-                    ..Content::default()
-                },
-                Section::Vendor(vendor) => vendor_content(
-                    rows.iter().find(|row| row.vendor == vendor).unwrap(),
-                    now,
-                    busy == Some(vendor),
-                ),
-                Section::Empty => empty_content(),
-            };
-            if new {
-                let hover = match section {
-                    Section::Vendor(vendor) => Some((self.hover.clone(), vendor)),
-                    _ => None,
-                };
-                let view = QuotaView::new(mtm, rect(0.0, 0.0, WIDTH, content.height), hover);
-                let item = NSMenuItem::new(mtm);
-                view.update(content, WIDTH);
-                item.setView(Some(&view));
-                menu.insertItem_atIndex(&item, index as isize);
-                self.items.insert(
-                    index,
-                    Item {
-                        section,
-                        item,
-                        view,
-                    },
-                );
+            let item = if let Some(old_index) =
+                self.items.iter().position(|item| item.section == section)
+            {
+                let item = self.items.remove(old_index);
+                menu.removeItem(&item.item);
+                item
+            } else if let Some(old_index) =
+                self.folded.iter().position(|item| item.section == section)
+            {
+                self.folded.swap_remove(old_index)
             } else {
-                let item = &self.items[index];
-                // A custom item tracks its view's frame changes during menu tracking.
-                item.view.update(content, WIDTH);
-            }
+                let view = QuotaView::new(mtm, frame, section.part(), self.interaction.clone());
+                let item = NSMenuItem::new(mtm);
+                item.setView(Some(&view));
+                Item {
+                    section,
+                    item,
+                    view,
+                }
+            };
+            item.view.update(content, frame);
+            item.view.set_attached(true);
+            menu.insertItem_atIndex(&item.item, index as isize);
+            self.items.insert(index, item);
         }
         self.update_columns(mtm, &gauges, now);
     }
 
     fn update_columns(&mut self, mtm: MainThreadMarker, gauges: &[(&Row, Slot)], now: SystemTime) {
-        let same_columns = self.columns.len() == gauges.len()
-            && self
-                .columns
-                .iter()
-                .zip(gauges)
-                .all(|((vendor, _), (row, _))| *vendor == row.vendor);
         self.columns.retain(|(vendor, view)| {
             if gauges.iter().any(|(row, _)| row.vendor == *vendor) {
                 true
             } else {
+                view.set_attached(false);
                 view.removeFromSuperview();
                 false
             }
@@ -1079,20 +1598,18 @@ impl MenuContent {
             {
                 view
             } else {
-                let view = QuotaView::new(mtm, frame, Some((self.hover.clone(), row.vendor)));
+                let view = QuotaView::new(
+                    mtm,
+                    frame,
+                    Part::Column(row.vendor),
+                    self.interaction.clone(),
+                );
+                parent.view.addSubview(&view);
+                view.set_attached(true);
                 self.columns.push((row.vendor, view));
                 &self.columns.last().unwrap().1
             };
-            if view.frame() != frame {
-                view.setFrame(frame);
-            }
-            view.update(gauge(row, now, *slot, width), width);
-        }
-        if !same_columns {
-            self.columns
-                .sort_by_key(|(vendor, _)| Vendor::ALL.iter().position(|entry| entry == vendor));
-            let views: Vec<&NSView> = self.columns.iter().map(|(_, view)| &***view).collect();
-            parent.view.setSubviews(&NSArray::from_slice(&views));
+            view.update(gauge(row, now, *slot, width), frame);
         }
     }
 }
@@ -1125,57 +1642,220 @@ pub(crate) fn refresh_title(
 
 /// Draw the custom menu content without presenting an NSMenu.
 #[doc(hidden)]
-pub fn preview_image(mtm: MainThreadMarker, rows: &[Row], now: SystemTime) -> Retained<NSImage> {
-    let gauges = visible_gauges(rows, now);
-    let mut views = Vec::new();
-    let mut height = 0.0;
-    if !gauges.is_empty() {
-        height += GAUGE_HEIGHT;
-        let strip = Content {
-            height: GAUGE_HEIGHT,
-            divider: true,
-            ..Content::default()
-        };
-        views.push((0.0, height, WIDTH, strip));
-        for ((row, slot), (x, width)) in gauges.iter().zip(gauge_columns(gauges.len())) {
-            views.push((x, height, width, gauge(row, now, *slot, width)));
-        }
-    }
-    if rows.is_empty() {
-        let content = empty_content();
-        height += content.height;
-        views.push((0.0, height, WIDTH, content));
-    }
-    for row in rows {
-        let content = vendor_content(row, now, false);
-        height += content.height;
-        views.push((0.0, height, WIDTH, content));
-    }
-    let views: Vec<_> = views
-        .into_iter()
-        .map(|(x, bottom, width, content)| {
-            let view = QuotaView::new(mtm, rect(0.0, 0.0, width, content.height), None);
-            view.update(content, width);
-            (x, height - bottom, view)
-        })
-        .collect();
-    let draw = block2::RcBlock::new(move |_: NSRect| {
-        for (x, y, view) in &views {
-            NSGraphicsContext::saveGraphicsState_class();
-            let translation = NSAffineTransform::transform();
-            translation.translateXBy_yBy(*x, *y);
-            translation.concat();
-            view.drawRect(view.bounds());
-            NSGraphicsContext::restoreGraphicsState_class();
-        }
-        true.into()
-    });
-    NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(WIDTH, height), false, &draw)
+pub fn preview_image(_: MainThreadMarker, rows: &[Row], now: SystemTime) -> Retained<NSImage> {
+    preview(
+        rows,
+        now,
+        &Preview {
+            disclosure: Disclosure::All,
+            ..Preview::default()
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row(vendor: Vendor, quota: Quota) -> Row {
+        Row {
+            vendor,
+            last_good: Some(model::Reading {
+                quota,
+                read_at: UNIX_EPOCH,
+            }),
+            error: None,
+        }
+    }
+
+    fn balance() -> Quota {
+        Quota::Balance {
+            cents: 301,
+            available: true,
+        }
+    }
+
+    fn plans() -> Quota {
+        Quota::Pools {
+            pools: vec![Pool {
+                name: None,
+                windows: vec![Window {
+                    label: model::Label::FiveHour,
+                    left_pct: 100,
+                    resets: Reset::At(10_800),
+                    in_icon: true,
+                }],
+            }],
+            reset_credit: None,
+        }
+    }
+
+    #[test]
+    fn menu_disclosure_layout_preserves_required_sections_and_order() {
+        autoreleasepool(|_| {
+            use Part::*;
+            use Vendor::*;
+
+            let mut failed = row(Codex, plans());
+            failed.error = Some(ProbeError::Failed("test error".into()));
+            let rows = [
+                row(Claude, plans()),
+                failed,
+                row(Antigravity, Quota::NoPlanLimits),
+                row(DeepSeek, balance()),
+            ];
+            let columns = [Column(Claude), Column(Codex), Column(DeepSeek)];
+            let mut heights = Vec::new();
+            for (disclosure, details) in [
+                (
+                    Disclosure::Collapsed,
+                    vec![Detail(Codex), Detail(Antigravity)],
+                ),
+                (
+                    Disclosure::Single(Claude),
+                    vec![Detail(Claude), Detail(Codex), Detail(Antigravity)],
+                ),
+                (
+                    Disclosure::All,
+                    vec![
+                        Detail(Claude),
+                        Detail(Codex),
+                        Detail(Antigravity),
+                        Detail(DeepSeek),
+                    ],
+                ),
+            ] {
+                let state = Preview {
+                    disclosure,
+                    ..Preview::default()
+                };
+                let (size, parts) = preview_layout(&rows, UNIX_EPOCH, &state);
+                assert_eq!(
+                    parts.iter().map(|(part, _)| *part).collect::<Vec<_>>(),
+                    [columns.as_slice(), &details, &[Toggle]].concat(),
+                );
+                assert_eq!(size.width, 336.0);
+                assert_eq!(parts[0].1, rect(12.0, 0.0, 104.0, 116.0));
+                assert_eq!(parts[1].1, rect(116.0, 0.0, 104.0, 116.0));
+                assert_eq!(parts[2].1, rect(220.0, 0.0, 104.0, 116.0));
+                let mut top = 116.0;
+                for (_, frame) in &parts[3..] {
+                    assert_eq!(frame.origin, NSPoint::new(0.0, top));
+                    assert_eq!(frame.size.width, 336.0);
+                    top += frame.size.height;
+                }
+                assert_eq!(parts.last().unwrap().1, rect(0.0, top - 28.0, 336.0, 28.0));
+                assert_eq!(size.height, top);
+                heights.push(top);
+            }
+            assert!(heights[0] < heights[1] && heights[1] < heights[2]);
+            let (size, parts) = preview_layout(&[], UNIX_EPOCH, &Preview::default());
+            assert_eq!(parts, [(Empty, NSRect::new(NSPoint::ZERO, size))]);
+
+            let (_, parts) = preview_layout(
+                &[row(Codex, Quota::NoPlanLimits)],
+                UNIX_EPOCH,
+                &Preview::default(),
+            );
+            assert_eq!(parts[0].0, Detail(Codex));
+            assert_eq!(parts[0].1.origin.y, 0.0);
+            assert_eq!(parts[1].0, Toggle);
+        });
+    }
+
+    #[test]
+    fn menu_capsule_insets_clear_the_dividers() {
+        assert_eq!(
+            capsule_frame(Part::Column(Vendor::Claude), 78.0, 116.0),
+            Some(rect(3.0, 3.0, 72.0, 110.0))
+        );
+        assert_eq!(
+            capsule_frame(Part::Detail(Vendor::Claude), 336.0, 83.0),
+            Some(rect(6.0, 3.0, 324.0, 77.0))
+        );
+        assert_eq!(
+            capsule_frame(Part::Toggle, 336.0, 28.0),
+            Some(rect(6.0, 2.0, 324.0, 24.0))
+        );
+    }
+
+    fn raster(image: &NSImage, dark: bool) -> Retained<NSBitmapImageRep> {
+        let size = image.size();
+        let bitmap = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                size.width as isize,
+                size.height as isize,
+                8, 4, true, false, NSCalibratedRGBColorSpace, 0, 0,
+            )
+        }.unwrap();
+        let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&bitmap).unwrap();
+        let appearance = NSAppearance::appearanceNamed(unsafe {
+            if dark {
+                NSAppearanceNameDarkAqua
+            } else {
+                NSAppearanceNameAqua
+            }
+        })
+        .unwrap();
+        let draw = block2::RcBlock::new(|| {
+            let frame = NSRect::new(NSPoint::ZERO, size);
+            NSGraphicsContext::saveGraphicsState_class();
+            NSGraphicsContext::setCurrentContext(Some(&context));
+            NSRectFillUsingOperation(frame, NSCompositingOperation::Clear);
+            image.drawInRect(frame);
+            NSGraphicsContext::restoreGraphicsState_class();
+        });
+        appearance.performAsCurrentDrawingAppearance(&draw);
+        bitmap
+    }
+
+    #[test]
+    fn menu_preview_uses_current_appearance_and_dims_graphics_only() {
+        autoreleasepool(|_| {
+            let rows = [
+                row(Vendor::Claude, plans()),
+                row(Vendor::DeepSeek, balance()),
+            ];
+            let state = Preview::default();
+            let idle = preview(&rows, UNIX_EPOCH, &state);
+            let focused = preview(
+                &rows,
+                UNIX_EPOCH,
+                &Preview {
+                    hovered: Some(Vendor::Claude),
+                    ..state
+                },
+            );
+
+            for dark in [false, true] {
+                let idle = raster(&idle, dark);
+                let focused = raster(&focused, dark);
+                // Both images also draw the text beneath the same orb.
+                let orb = idle.colorAtX_y(246, 30).unwrap();
+                let dimmed = focused.colorAtX_y(246, 30).unwrap();
+                assert!((orb.alphaComponent() - 0.95).abs() < 0.01);
+                assert!((dimmed.alphaComponent() / orb.alphaComponent() - 0.70).abs() < 0.01);
+                let mut text_visible = false;
+                for y in 58..74 {
+                    for x in 227..265 {
+                        let text = idle.colorAtX_y(x, y).unwrap();
+                        text_visible |= text.alphaComponent() > 0.0;
+                        assert_eq!(text, focused.colorAtX_y(x, y).unwrap());
+                    }
+                }
+                assert!(text_visible);
+                let color = orb
+                    .colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+                    .unwrap();
+                let expected_blue = if dark { 255 } else { 235 };
+                assert!((color.blueComponent() - f64::from(expected_blue) / 255.0).abs() < 0.025);
+                assert_eq!(focused.colorAtX_y(14, 20).unwrap().alphaComponent(), 0.0);
+                assert!(focused.colorAtX_y(18, 20).unwrap().alphaComponent() > 0.0);
+            }
+        });
+    }
 
     #[test]
     fn menu_column_edges_and_empty_strip() {
@@ -1216,12 +1896,7 @@ mod tests {
                 transform.scaleBy(scale as f64);
                 transform.translateXBy_yBy(0.0, 2.25);
                 transform.concat();
-                Content {
-                    height: 8.0,
-                    divider: true,
-                    ..Content::default()
-                }
-                .draw();
+                draw_divider();
                 NSGraphicsContext::restoreGraphicsState_class();
 
                 let visible_rows = |x| {

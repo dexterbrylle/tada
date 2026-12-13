@@ -4,11 +4,11 @@ use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
 use ai_quota::model::{
-    Label, Pool, ProbeError, Quota, Reading, Reset, ResetCredit, Row, Vendor, Window,
+    Disclosure, Label, Pool, ProbeError, Quota, Reading, Reset, ResetCredit, Row, Vendor, Window,
 };
 use ai_quota::{icon, menu};
 use block2::RcBlock;
-use objc2::{rc::autoreleasepool, AnyThread, MainThreadMarker};
+use objc2::{rc::autoreleasepool, AnyThread};
 use objc2_app_kit::{
     NSAffineTransformNSAppKitAdditions, NSAppearance, NSAppearanceNameAqua,
     NSAppearanceNameDarkAqua, NSBitmapImageFileType, NSBitmapImageRep, NSCalibratedRGBColorSpace,
@@ -200,7 +200,7 @@ fn write_png(
     }
 }
 
-fn render(out: &Path, scenario: Scenario, dark: bool, mtm: MainThreadMarker) -> io::Result<()> {
+fn render(out: &Path, scenario: Scenario, dark: bool) -> io::Result<()> {
     autoreleasepool(|_| {
         let appearance_name = unsafe {
             if dark {
@@ -225,21 +225,48 @@ fn render(out: &Path, scenario: Scenario, dark: bool, mtm: MainThreadMarker) -> 
                 true,
             )
             .and_then(|()| {
-                let menu = menu::preview_image(mtm, &rows, now);
-                write_png(
-                    &out.join(format!("{prefix}-menu.png")),
-                    &menu,
-                    2.0,
-                    dark,
-                    false,
-                )?;
-                write_png(
-                    &out.join(format!("{prefix}-menu-1x.png")),
-                    &menu,
-                    1.0,
-                    dark,
-                    false,
-                )
+                let all = menu::Preview {
+                    disclosure: Disclosure::All,
+                    ..menu::Preview::default()
+                };
+                for (suffix, state) in [
+                    ("", all),
+                    ("-collapsed", menu::Preview::default()),
+                    (
+                        "-single-claude",
+                        menu::Preview {
+                            disclosure: Disclosure::Single(Vendor::Claude),
+                            ..menu::Preview::default()
+                        },
+                    ),
+                    (
+                        "-single-antigravity-hover-codex",
+                        menu::Preview {
+                            disclosure: Disclosure::Single(Vendor::Antigravity),
+                            hovered: Some(Vendor::Codex),
+                            ..menu::Preview::default()
+                        },
+                    ),
+                    (
+                        "-all-hover-toggle",
+                        menu::Preview {
+                            toggle_hovered: true,
+                            ..all
+                        },
+                    ),
+                ] {
+                    let image = menu::preview(&rows, now, &state);
+                    for (scale, resolution) in [(2.0, ""), (1.0, "-1x")] {
+                        write_png(
+                            &out.join(format!("{prefix}-menu{suffix}{resolution}.png")),
+                            &image,
+                            scale,
+                            dark,
+                            false,
+                        )?;
+                    }
+                }
+                Ok(())
             });
         });
         appearance.performAsCurrentDrawingAppearance(&draw);
@@ -259,7 +286,6 @@ fn main() -> io::Result<()> {
     let zone = NSTimeZone::timeZoneWithName(&NSString::from_str("Asia/Manila"))
         .ok_or_else(|| io::Error::other("Asia/Manila unavailable"))?;
     NSTimeZone::setDefaultTimeZone(&zone);
-    let mtm = MainThreadMarker::new().expect("AppKit requires the main thread");
     for scenario in [
         Scenario::Today,
         Scenario::Low,
@@ -267,8 +293,8 @@ fn main() -> io::Result<()> {
         Scenario::Fewer,
         Scenario::Empty,
     ] {
-        render(out, scenario, false, mtm)?;
-        render(out, scenario, true, mtm)?;
+        render(out, scenario, false)?;
+        render(out, scenario, true)?;
     }
     Ok(())
 }
