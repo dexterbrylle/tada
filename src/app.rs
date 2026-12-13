@@ -64,6 +64,16 @@ extern "C" {
     static kCFRunLoopCommonModes: *const c_void;
 }
 
+extern "C" {
+    fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
+}
+
+fn relieve_malloc_pressure() {
+    // SAFETY: libSystem accepts a null zone and zero goal to reclaim as much as possible
+    // across all malloc zones.
+    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+}
+
 fn on_main(action: impl Fn() + Send + 'static) {
     let block = RcBlock::new(move || autoreleasepool(|_| action()));
     // Core Foundation copies the block and delivers it on the main run loop.
@@ -135,7 +145,10 @@ define_class!(
 
         #[unsafe(method(menuWillOpen:))]
         fn menu_will_open(&self, _: &NSMenu) {
-            with_state(|state, _| state.open = true);
+            with_state(|state, _| {
+                state.open = true;
+                state.cancel_memory_relief();
+            });
             // Menu items must be changed outside menuWillOpen.
             on_main(|| {
                 with_state(|state, mtm| {
@@ -154,6 +167,7 @@ define_class!(
                 state.open = false;
                 state.update_menu(mtm, SystemTime::now());
                 state.content.clear_hover();
+                state.schedule_memory_relief();
             });
         }
     }
@@ -244,6 +258,7 @@ struct State {
     refresh: RefreshState,
     probing: Option<Vendor>,
     spinner_timer: Option<Retained<NSTimer>>,
+    memory_relief_timer: Option<Retained<NSTimer>>,
     open: bool,
     wake_timer: Option<Retained<NSTimer>>,
 }
@@ -256,6 +271,7 @@ impl State {
         self.cancellation.request();
         self.open = false;
         self.sync_spinner();
+        self.cancel_memory_relief();
         self.menu.cancelTrackingWithoutAnimation();
         self.cancellation.cancel();
         // Let process exit remove the item. setVisible persists the hidden state across launches.
@@ -334,6 +350,39 @@ impl State {
         }
     }
 
+    fn cancel_memory_relief(&mut self) {
+        if let Some(timer) = self.memory_relief_timer.take() {
+            timer.invalidate();
+        }
+    }
+
+    fn schedule_memory_relief(&mut self) {
+        self.cancel_memory_relief();
+        if self.cancellation.requested() {
+            return;
+        }
+        let timer =
+            common_timer(2.0, false, |timer| {
+                // SAFETY: NSTimer passes a live timer. Retain it if with_state defers the action.
+                let timer = unsafe { Retained::retain(timer.as_ptr()).unwrap() };
+                with_state(move |state, _| {
+                    if state.memory_relief_timer.as_ref().is_some_and(|pending| {
+                        Retained::as_ptr(pending) == Retained::as_ptr(&timer)
+                    }) {
+                        state.memory_relief_timer = None;
+                        state.relieve_memory_if_closed();
+                    }
+                });
+            });
+        self.memory_relief_timer = Some(timer);
+    }
+
+    fn relieve_memory_if_closed(&self) {
+        if !self.open && !self.cancellation.requested() {
+            relieve_malloc_pressure();
+        }
+    }
+
     fn drain(&mut self, mtm: MainThreadMarker) {
         while let Ok(event) = self.events.try_recv() {
             refresh::apply(&mut self.rows, &event);
@@ -347,6 +396,7 @@ impl State {
                 }
                 Event::Done(time) => {
                     self.finished = Some(time);
+                    self.relieve_memory_if_closed();
                     if let Some(trigger) = self.refresh.done() {
                         self.start_refresh(trigger);
                     }
@@ -414,17 +464,27 @@ fn worker(
 ) {
     cancellation.install();
     let mut refresher = Refresher::new(home);
+    let publish = |event| {
+        if !cancellation.requested() && events.send(event).is_ok() {
+            on_main(|| with_state(State::drain));
+        }
+    };
     for trigger in requests {
         if cancellation.requested() {
             break;
         }
-        autoreleasepool(|_| {
-            refresher.run_once(trigger, &mut |event| {
-                if !cancellation.requested() && events.send(event).is_ok() {
-                    on_main(|| with_state(State::drain));
-                }
+        let done = autoreleasepool(|_| {
+            let mut done = None;
+            refresher.run_once(trigger, &mut |event| match event {
+                Event::Done(_) => done = Some(event),
+                _ => publish(event),
             });
+            done
         });
+        // The main thread can reclaim free pages once the worker's pool has drained.
+        if let Some(event) = done {
+            publish(event);
+        }
     }
 }
 
@@ -657,6 +717,7 @@ pub fn run() {
             refresh: RefreshState::default(),
             probing: None,
             spinner_timer: None,
+            memory_relief_timer: None,
             open: false,
             wake_timer: None,
         });
@@ -699,6 +760,7 @@ pub fn run() {
         state.cancellation.cancel();
         state.open = false;
         state.sync_spinner();
+        state.cancel_memory_relief();
         if let Some(timer) = state.wake_timer {
             timer.invalidate();
         }
@@ -710,6 +772,11 @@ mod tests {
     use super::*;
 
     const NOW: SystemTime = SystemTime::UNIX_EPOCH;
+
+    #[test]
+    fn malloc_pressure_relief_is_safe_without_appkit() {
+        relieve_malloc_pressure();
+    }
 
     #[test]
     fn manual_requests_coalesce_behind_an_automatic_refresh() {
