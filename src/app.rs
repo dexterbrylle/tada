@@ -19,8 +19,8 @@ use objc2::{define_class, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff,
     NSControlStateValueOn, NSEventModifierFlags, NSEventTrackingRunLoopMode, NSMenu,
-    NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusBarButton, NSStatusItem,
-    NSVariableStatusItemLength, NSWorkspace, NSWorkspaceDidWakeNotification,
+    NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusBarButton, NSVariableStatusItemLength,
+    NSWorkspace, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{NSNotification, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer};
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
@@ -168,7 +168,6 @@ define_class!(
 );
 
 struct State {
-    status: Retained<NSStatusItem>,
     cancellation: Arc<Cancellation>,
     menu: Retained<NSMenu>,
     button: Retained<NSStatusBarButton>,
@@ -200,9 +199,9 @@ impl State {
         self.cancellation.request();
         self.open = false;
         self.sync_spinner();
-        self.status.setVisible(false);
         self.menu.cancelTrackingWithoutAnimation();
         self.cancellation.cancel();
+        // Let process exit remove the item. setVisible persists the hidden state across launches.
         NSApplication::sharedApplication(mtm).terminate(None);
     }
 
@@ -572,7 +571,6 @@ pub fn run() {
     std::thread::spawn(move || worker(home, request_rx, event_tx, worker_cancellation));
     APP.with_borrow_mut(|state| {
         *state = Some(State {
-            status: status.clone(),
             cancellation,
             menu: menu.clone(),
             button,
