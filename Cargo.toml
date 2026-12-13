@@ -19,6 +19,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSAccessibilityConstants",
     "NSAccessibilityProtocols",
     "NSAppearance",
+    "NSAffineTransform",
     "NSApplication",
     "NSAttributedString",
     "NSBezierPath",
@@ -29,6 +30,11 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSControl",
     "NSEvent",
     "NSFont",
+    "NSFontDescriptor",
+    "NSParagraphStyle",
+    "NSText",
+    "block2",
+    "objc2-core-foundation",
     "NSGraphics",
     "NSGraphicsContext",
     "NSImage",
@@ -36,6 +42,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSMenu",
     "NSMenuItem",
     "NSProgressIndicator",
+    "NSRunningApplication",
     "NSResponder",
     "NSStatusBar",
     "NSStatusBarButton",
@@ -51,6 +58,9 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSArray",
     "NSAttributedString",
     "NSCalendar",
+    "NSAffineTransform",
+    "NSData",
+    "NSOperation",
     "NSDate",
     "NSDateFormatter",
     "NSDictionary",
@@ -65,9 +75,8 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSTimeZone",
     "NSTimer",
 ] }
-objc2-service-management = { version = "0.3.2", default-features = false, features = ["std", "SMAppService"] }
+objc2-service-management = { version = "0.3.2", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
 block2 = "0.6.2"
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [profile.release]

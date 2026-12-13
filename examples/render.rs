@@ -1,0 +1,266 @@
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::time::{Duration, UNIX_EPOCH};
+
+use ai_quota::model::{
+    Label, Pool, ProbeError, Quota, Reading, Reset, ResetCredit, Row, Vendor, Window,
+};
+use ai_quota::{icon, menu};
+use block2::RcBlock;
+use objc2::{rc::autoreleasepool, AnyThread, MainThreadMarker};
+use objc2_app_kit::{
+    NSAffineTransformNSAppKitAdditions, NSAppearance, NSAppearanceNameAqua,
+    NSAppearanceNameDarkAqua, NSBitmapImageFileType, NSBitmapImageRep, NSCalibratedRGBColorSpace,
+    NSColor, NSCompositingOperation, NSGraphicsContext, NSImage, NSImageCacheMode,
+    NSRectFillUsingOperation,
+};
+use objc2_foundation::{NSAffineTransform, NSDictionary, NSPoint, NSRect, NSString, NSTimeZone};
+
+// 2026-12-13 21:09 in Asia/Manila.
+const NOW: i64 = 1_797_167_340;
+const SATURDAY: i64 = NOW + 5 * 86_400 + 10 * 3600 + 51 * 60;
+const SUNDAY: i64 = SATURDAY + 16 * 3600;
+const CREDIT_EXPIRY: i64 = SATURDAY + 7 * 86_400;
+
+#[derive(Clone, Copy)]
+enum Scenario {
+    Today,
+    Low,
+    Failed,
+    Fewer,
+    Empty,
+}
+
+impl Scenario {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Today => "today",
+            Self::Low => "low",
+            Self::Failed => "failed",
+            Self::Fewer => "fewer",
+            Self::Empty => "empty",
+        }
+    }
+
+    fn rows(self) -> Vec<Row> {
+        let credit = ResetCredit {
+            count: 1,
+            expires_at: Some(CREDIT_EXPIRY),
+        };
+        let claude = |short, week, minutes| plan(None, Some((short, minutes)), (week, SATURDAY));
+        let codex =
+            |short, week, minutes| plan(None, Some((short, minutes)), (week, SUNDAY + 9 * 3600));
+        let agy = |short, week, minutes| Quota::Pools {
+            pools: vec![
+                plan(Some("Gemini"), Some((short, minutes)), (week, SUNDAY)),
+                plan(Some("Claude and GPT"), None, (0, SUNDAY)),
+            ],
+            reset_credit: None,
+        };
+        let balance = |cents| {
+            row(
+                Vendor::DeepSeek,
+                Quota::Balance {
+                    cents,
+                    available: true,
+                },
+            )
+        };
+        match self {
+            Self::Today => vec![
+                row(Vendor::Claude, pools(claude(97, 98, 171), None)),
+                row(Vendor::Codex, pools(codex(98, 99, 298), Some(credit))),
+                row(Vendor::Antigravity, agy(99, 95, 298)),
+                balance(301),
+            ],
+            Self::Low => vec![
+                row(Vendor::Claude, pools(claude(12, 41, 80), None)),
+                row(Vendor::Codex, pools(codex(63, 8, 185), None)),
+                row(Vendor::Antigravity, agy(72, 55, 160)),
+                balance(62),
+            ],
+            Self::Failed => {
+                let mut stale = row(Vendor::Claude, pools(claude(97, 98, 171), None));
+                stale.last_good.as_mut().unwrap().read_at -= Duration::from_secs(75 * 60);
+                stale.error = Some(ProbeError::Failed("Example refresh failed".into()));
+                vec![
+                    stale,
+                    row(Vendor::Codex, pools(codex(0, 84, 72), Some(credit))),
+                    row(Vendor::Antigravity, agy(99, 95, 298)),
+                    balance(301),
+                ]
+            }
+            Self::Fewer => vec![
+                row(Vendor::Claude, pools(claude(76, 88, 198), None)),
+                row(Vendor::Codex, Quota::NoPlanLimits),
+            ],
+            Self::Empty => Vec::new(),
+        }
+    }
+}
+
+fn plan(name: Option<&str>, session: Option<(u8, i64)>, week: (u8, i64)) -> Pool {
+    let mut windows = Vec::new();
+    if let Some((left_pct, minutes)) = session {
+        windows.push(Window {
+            label: Label::FiveHour,
+            left_pct,
+            resets: Reset::At(NOW + minutes * 60),
+            in_icon: true,
+        });
+    }
+    windows.push(Window {
+        label: Label::Week,
+        left_pct: week.0,
+        resets: Reset::At(week.1),
+        in_icon: true,
+    });
+    Pool {
+        name: name.map(str::to_owned),
+        windows,
+    }
+}
+
+fn pools(pool: Pool, reset_credit: Option<ResetCredit>) -> Quota {
+    Quota::Pools {
+        pools: vec![pool],
+        reset_credit,
+    }
+}
+
+fn row(vendor: Vendor, quota: Quota) -> Row {
+    Row {
+        vendor,
+        last_good: Some(Reading {
+            quota,
+            read_at: UNIX_EPOCH + Duration::from_secs(NOW as u64),
+        }),
+        error: None,
+    }
+}
+
+fn write_png(
+    path: &Path,
+    image: &NSImage,
+    scale: f64,
+    dark: bool,
+    template: bool,
+) -> io::Result<()> {
+    let size = image.size();
+    let bitmap = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(), std::ptr::null_mut(),
+            (size.width * scale).ceil() as isize, (size.height * scale).ceil() as isize,
+            8, 4, true, false, NSCalibratedRGBColorSpace, 0, 0,
+        )
+    }.ok_or_else(|| io::Error::other("could not allocate bitmap"))?;
+    let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&bitmap)
+        .ok_or_else(|| io::Error::other("could not create bitmap context"))?;
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(&context));
+    let transform = NSAffineTransform::transform();
+    transform.scaleBy(scale);
+    transform.concat();
+    let bounds = NSRect::new(NSPoint::ZERO, size);
+    NSRectFillUsingOperation(bounds, NSCompositingOperation::Clear);
+    image.setCacheMode(NSImageCacheMode::Never);
+    image.drawInRect(bounds);
+    if dark && template {
+        NSColor::whiteColor().setFill();
+        NSRectFillUsingOperation(bounds, NSCompositingOperation::SourceAtop);
+    }
+    let background = if dark { 0.11 } else { 0.96 };
+    NSColor::colorWithCalibratedWhite_alpha(background, 1.0).setFill();
+    NSRectFillUsingOperation(bounds, NSCompositingOperation::DestinationOver);
+    NSGraphicsContext::restoreGraphicsState_class();
+
+    let png = unsafe {
+        bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+    }
+    .ok_or_else(|| io::Error::other("could not encode PNG"))?;
+    let png = png.to_vec();
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => io::Write::write_all(&mut file, &png),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if fs::read(path)? == png {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    error.kind(),
+                    format!("{} already exists with different contents", path.display()),
+                ))
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn render(out: &Path, scenario: Scenario, dark: bool, mtm: MainThreadMarker) -> io::Result<()> {
+    autoreleasepool(|_| {
+        let appearance_name = unsafe {
+            if dark {
+                NSAppearanceNameDarkAqua
+            } else {
+                NSAppearanceNameAqua
+            }
+        };
+        let appearance = NSAppearance::appearanceNamed(appearance_name)
+            .ok_or_else(|| io::Error::other("AppKit appearance unavailable"))?;
+        let result = std::cell::RefCell::new(Ok(()));
+        let draw = RcBlock::new(|| {
+            let rows = scenario.rows();
+            let now = UNIX_EPOCH + Duration::from_secs(NOW as u64);
+            let theme = if dark { "dark" } else { "light" };
+            let prefix = format!("{}-{theme}", scenario.name());
+            *result.borrow_mut() = write_png(
+                &out.join(format!("{prefix}-icon.png")),
+                &icon::image(&icon::slots(&rows, now)),
+                8.0,
+                dark,
+                true,
+            )
+            .and_then(|()| {
+                write_png(
+                    &out.join(format!("{prefix}-menu.png")),
+                    &menu::preview_image(mtm, &rows, now),
+                    2.0,
+                    dark,
+                    false,
+                )
+            });
+        });
+        appearance.performAsCurrentDrawingAppearance(&draw);
+        drop(draw);
+        result.into_inner()
+    })
+}
+
+fn main() -> io::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let output = args
+        .next()
+        .filter(|_| args.next().is_none())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "usage: render OUT_DIR"))?;
+    let out = Path::new(&output);
+    fs::create_dir_all(out)?;
+    let zone = NSTimeZone::timeZoneWithName(&NSString::from_str("Asia/Manila"))
+        .ok_or_else(|| io::Error::other("Asia/Manila unavailable"))?;
+    NSTimeZone::setDefaultTimeZone(&zone);
+    let mtm = MainThreadMarker::new().expect("AppKit requires the main thread");
+    for scenario in [
+        Scenario::Today,
+        Scenario::Low,
+        Scenario::Failed,
+        Scenario::Fewer,
+        Scenario::Empty,
+    ] {
+        render(out, scenario, false, mtm)?;
+        render(out, scenario, true, mtm)?;
+    }
+    Ok(())
+}
