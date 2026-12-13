@@ -271,7 +271,10 @@ fn row_phrase(row: &Row) -> Option<String> {
     let name = row.vendor.name();
     match &reading.quota {
         Quota::Pools { .. } => vendor_value(&reading.quota).map(|v| format!("{name} {v}% left")),
-        Quota::Balance { cents, .. } => Some(format!("{name} {} left", balance_text(*cents))),
+        Quota::Balance { cents, available } => {
+            let note = if *available { "" } else { ", unavailable" };
+            Some(format!("{name} {} left{note}", balance_text(*cents)))
+        }
         Quota::NoPlanLimits => Some(format!("{name} API key, no plan limits")),
     }
 }
@@ -282,24 +285,27 @@ pub fn accessibility_label(rows: &[Row], now: SystemTime) -> String {
     }
     let mut parts = Vec::with_capacity(rows.len());
     for row in rows {
-        if row.last_good.is_none() {
-            parts.push(format!("{} not read yet", row.vendor.name()));
-            continue;
-        }
-        let Some(phrase) = row_phrase(row) else {
-            parts.push(format!("{} not read yet", row.vendor.name()));
+        let name = row.vendor.name();
+        let (Some(reading), Some(phrase)) = (row.last_good.as_ref(), row_phrase(row)) else {
+            parts.push(if row.error.is_some() {
+                format!("{name} read failed")
+            } else {
+                format!("{name} not read yet")
+            });
             continue;
         };
-        let reading = row.last_good.as_ref().unwrap();
-        let stale = is_stale(reading.read_at, now) && !matches!(reading.quota, Quota::NoPlanLimits);
-        if stale {
-            parts.push(format!(
-                "{phrase}, last read {}",
-                hhmm(unix_seconds(reading.read_at))
-            ));
-        } else {
-            parts.push(phrase);
+        let no_limits = matches!(reading.quota, Quota::NoPlanLimits);
+        let stamp = format!(", last read {}", hhmm(unix_seconds(reading.read_at)));
+        let mut text = phrase;
+        if row.error.is_some() {
+            text.push_str(", read failed");
+            if !no_limits {
+                text.push_str(&stamp);
+            }
+        } else if !no_limits && is_stale(reading.read_at, now) {
+            text.push_str(&stamp);
         }
+        parts.push(text);
     }
     parts.join(", ")
 }
@@ -605,6 +611,71 @@ mod tests {
         assert_eq!(
             accessibility_label(&[], now),
             "Tada: No supported tools found"
+        );
+    }
+
+    #[test]
+    fn a_failed_read_says_so_without_the_error_text() {
+        let now = SystemTime::now();
+        let rows = vec![
+            Row {
+                vendor: Vendor::Claude,
+                last_good: Some(reading(
+                    one_pool(Some(97), Some(92)),
+                    Duration::from_secs(60),
+                )),
+                error: Some(ProbeError::Failed("exit 1: secret".into())),
+            },
+            Row {
+                vendor: Vendor::Codex,
+                last_good: None,
+                error: Some(ProbeError::Failed("no reply".into())),
+            },
+        ];
+        let label = accessibility_label(&rows, now);
+        assert!(
+            label.starts_with("Claude 97% left, read failed, last read "),
+            "{label}"
+        );
+        assert!(label.ends_with(", Codex read failed"), "{label}");
+        assert_eq!(
+            label.len(),
+            "Claude 97% left, read failed, last read 00:00, Codex read failed".len()
+        );
+        assert!(!label.contains("secret"), "{label}");
+    }
+
+    #[test]
+    fn a_failed_read_of_an_api_key_has_no_read_time() {
+        let now = SystemTime::now();
+        let rows = vec![Row {
+            vendor: Vendor::Codex,
+            last_good: Some(reading(Quota::NoPlanLimits, Duration::from_secs(60))),
+            error: Some(ProbeError::Notice("no reply".into())),
+        }];
+        assert_eq!(
+            accessibility_label(&rows, now),
+            "Codex API key, no plan limits, read failed"
+        );
+    }
+
+    #[test]
+    fn an_unavailable_balance_says_unavailable() {
+        let now = SystemTime::now();
+        let rows = vec![Row {
+            vendor: Vendor::DeepSeek,
+            last_good: Some(reading(
+                Quota::Balance {
+                    cents: 301,
+                    available: false,
+                },
+                Duration::from_secs(60),
+            )),
+            error: None,
+        }];
+        assert_eq!(
+            accessibility_label(&rows, now),
+            "DeepSeek $3.01 left, unavailable"
         );
     }
 
