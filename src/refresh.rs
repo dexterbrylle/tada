@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::detect::{self, Installed};
-use crate::model::{ProbeError, Reading, Row, Vendor};
+use crate::model::{ProbeError, Quota, Reading, Row, Vendor};
 use crate::probe::{self, ProbeEnv};
 use crate::vendors::{antigravity, claude, codex, deepseek};
 
@@ -149,7 +149,9 @@ fn probe_vendor(item: &Installed, env: &ProbeEnv) -> Result<Reading, ProbeError>
         Vendor::DeepSeek => deepseek::parse(&bytes)?,
     };
     let read_at = match item.vendor {
-        Vendor::Claude => {
+        // A saved fetch time only dates a plan reading. An API key has no plan
+        // limits to date, and its saved time may be left over from an old plan.
+        Vendor::Claude if !matches!(quota, Quota::NoPlanLimits) => {
             UNIX_EPOCH + Duration::from_secs(claude::read_at(&env.home, now_unix())? as u64)
         }
         _ => SystemTime::now(),
@@ -438,6 +440,54 @@ mod tests {
         }
         assert_eq!(rows[0].error, Some(errors[1].clone()));
         assert_eq!(rows[0].last_good, Some(good));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_api_key_with_a_stale_saved_time_still_reads() {
+        let home = std::env::temp_dir().join(format!(
+            "ai-quota-refresh-api-key-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        let script = home.join(".local/bin/claude");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat '{}/tests/fixtures/claude-api-key.json'\n",
+                env!("CARGO_MANIFEST_DIR")
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // A plan reading saved an hour ago must not fail a key with no limits.
+        std::fs::write(
+            home.join(".claude.json"),
+            format!(
+                r#"{{"cachedUsageUtilization":{{"fetchedAtMs":{}}}}}"#,
+                (now_unix() - 60 * 60) * 1000
+            ),
+        )
+        .unwrap();
+
+        let mut refresher = Refresher::with_search(home.clone(), vec![home.join(".local/bin")]);
+        let mut rows: Vec<Row> = Vec::new();
+        refresher.run_once(Trigger::Timer, &mut |event| apply(&mut rows, &event));
+        assert_eq!(rows[0].error, None);
+        let good = rows[0].last_good.clone().expect("the read is kept");
+        assert_eq!(good.quota, Quota::NoPlanLimits);
+        let age = SystemTime::now()
+            .duration_since(good.read_at)
+            .expect("the read time is now");
+        assert!(age < Duration::from_secs(5), "read_at is {age:?} old");
         let _ = std::fs::remove_dir_all(&home);
     }
 
