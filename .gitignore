@@ -1,0 +1,7 @@
+/target/
+/dist/
+.DS_Store
+.agent-swarm/
+/spec.md
+/DESIGN.md
+/ai_quota_liquid_glass_mockup.html
