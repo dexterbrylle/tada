@@ -1,6 +1,12 @@
-use std::ffi::OsString;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::ffi::{OsStr, OsString};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::model::ProbeError;
 
@@ -30,6 +36,458 @@ pub struct ProbeSpec {
 pub const TIMEOUT: Duration = Duration::from_secs(20);
 pub const OUTPUT_CAP: usize = 256 * 1024;
 
-pub fn run(_spec: &ProbeSpec) -> Result<Vec<u8>, ProbeError> {
-    todo!()
+// A probe owns its process group, so the group is signalled directly instead of
+// going through an extra `kill` child process.
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+const SIGKILL: i32 = 9;
+
+/// How long to wait for stdout to close once the child is gone. A grandchild
+/// that escaped the process group can hold the pipe open; the read must not
+/// keep the refresh waiting.
+const READ_GRACE: Duration = Duration::from_millis(300);
+
+struct Shared {
+    out: Vec<u8>,
+    eof: bool,
+    capped: bool,
+    done_seen: bool,
+}
+
+fn kill_group(pid: u32) {
+    // Negative pid addresses the whole group created by process_group(0).
+    unsafe {
+        kill(-(pid as i32), SIGKILL);
+    }
+}
+
+fn base_env(home: &OsStr, program: &Path) -> Vec<(OsString, OsString)> {
+    let home_path = PathBuf::from(home);
+    let user = std::env::var_os("USER")
+        .filter(|value| !value.is_empty())
+        .or_else(|| home_path.file_name().map(|name| name.to_os_string()))
+        .unwrap_or_else(|| OsString::from("user"));
+
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = program.parent() {
+        dirs.push(parent.to_path_buf());
+    }
+    dirs.push(home_path.join(".local/bin"));
+    for dir in [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ] {
+        dirs.push(PathBuf::from(dir));
+    }
+    let path = dirs
+        .iter()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(":");
+
+    vec![
+        (OsString::from("HOME"), home.to_os_string()),
+        (OsString::from("USER"), user.clone()),
+        (OsString::from("LOGNAME"), user),
+        (
+            OsString::from("TMPDIR"),
+            std::env::temp_dir().into_os_string(),
+        ),
+        (OsString::from("LANG"), OsString::from("en_US.UTF-8")),
+        (OsString::from("PATH"), OsString::from(path)),
+    ]
+}
+
+fn exit_description(status: &ExitStatus) -> String {
+    match status.code() {
+        Some(code) => format!("exit status {code}"),
+        None => "a signal".to_string(),
+    }
+}
+
+fn spawn_writer(stdin: ChildStdin, bytes: Vec<u8>, keep_open: bool, stop: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        let mut stdin = stdin;
+        // A child that exits early closes the pipe; the write error is the
+        // child's business, not a probe failure by itself.
+        let _ = stdin.write_all(&bytes);
+        let _ = stdin.flush();
+        while keep_open && !stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(stdin);
+    });
+}
+
+fn spawn_reader(
+    mut stdout: impl Read + Send + 'static,
+    shared: Arc<(Mutex<Shared>, Condvar)>,
+    group: u32,
+    done: Option<fn(&[u8]) -> bool>,
+) {
+    thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let (capped, done_now) = {
+                        let mut state = shared.0.lock().unwrap();
+                        state.out.extend_from_slice(&chunk[..n]);
+                        if state.out.len() > OUTPUT_CAP {
+                            state.capped = true;
+                        }
+                        let done_now = done.is_some_and(|check| check(&state.out));
+                        if done_now {
+                            state.done_seen = true;
+                        }
+                        (state.capped, done_now)
+                    };
+                    if capped || done_now {
+                        kill_group(group);
+                        if capped {
+                            break;
+                        }
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let mut state = shared.0.lock().unwrap();
+        state.eof = true;
+        shared.1.notify_all();
+    });
+}
+
+pub fn run(spec: &ProbeSpec) -> Result<Vec<u8>, ProbeError> {
+    let name = spec
+        .program
+        .file_name()
+        .map(|part| part.to_string_lossy().into_owned())
+        .unwrap_or_else(|| spec.program.display().to_string());
+
+    if let Err(error) = std::fs::create_dir_all(&spec.work_dir) {
+        return Err(ProbeError::Failed(format!(
+            "{name}: working folder is unavailable: {error}"
+        )));
+    }
+
+    let home = spec
+        .env
+        .iter()
+        .find(|(key, _)| key == "HOME")
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var_os("HOME"))
+        .unwrap_or_else(|| OsString::from("/"));
+
+    let mut command = Command::new(&spec.program);
+    command
+        .args(&spec.args)
+        .current_dir(&spec.work_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env_clear()
+        .process_group(0);
+    match &spec.input {
+        ProbeInput::Null => {
+            command.stdin(Stdio::null());
+        }
+        ProbeInput::Bytes(_) | ProbeInput::Interactive { .. } => {
+            command.stdin(Stdio::piped());
+        }
+    }
+    for (key, value) in base_env(&home, &spec.program) {
+        command.env(key, value);
+    }
+    for (key, value) in &spec.env {
+        command.env(key, value);
+    }
+
+    let mut child = command
+        .spawn()
+        .map_err(|_| ProbeError::Failed(format!("{name}: could not start")))?;
+    let group = child.id();
+
+    let shared = Arc::new((
+        Mutex::new(Shared {
+            out: Vec::new(),
+            eof: false,
+            capped: false,
+            done_seen: false,
+        }),
+        Condvar::new(),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    if let Some(stdin) = child.stdin.take() {
+        let (bytes, keep_open) = match &spec.input {
+            ProbeInput::Bytes(bytes) => (bytes.clone(), false),
+            ProbeInput::Interactive { bytes, .. } => (bytes.clone(), true),
+            ProbeInput::Null => (Vec::new(), false),
+        };
+        spawn_writer(stdin, bytes, keep_open, Arc::clone(&stop));
+    }
+
+    let done = match &spec.input {
+        ProbeInput::Interactive { done, .. } => Some(*done),
+        _ => None,
+    };
+    if let Some(stdout) = child.stdout.take() {
+        spawn_reader(stdout, Arc::clone(&shared), group, done);
+    }
+
+    let start = Instant::now();
+    let mut timed_out = false;
+    let mut abandoned = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(_) => break None,
+        }
+        let stopping = {
+            let state = shared.0.lock().unwrap();
+            state.done_seen || state.capped
+        };
+        if stopping {
+            kill_group(group);
+        }
+        let elapsed = start.elapsed();
+        if !timed_out && elapsed >= spec.timeout {
+            timed_out = true;
+            kill_group(group);
+        }
+        if elapsed >= spec.timeout + Duration::from_secs(2) {
+            abandoned = true;
+            break None;
+        }
+        thread::sleep(Duration::from_millis(4));
+    };
+
+    // Whatever happened, nothing from this probe may outlive it.
+    kill_group(group);
+    stop.store(true, Ordering::Relaxed);
+    if !abandoned {
+        let _ = child.wait();
+    }
+
+    {
+        let (lock, ready) = &*shared;
+        let mut state = lock.lock().unwrap();
+        let deadline = Instant::now() + READ_GRACE;
+        while !state.eof && !state.capped {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (guard, _) = ready.wait_timeout(state, deadline - now).unwrap();
+            state = guard;
+        }
+    }
+
+    let (out, capped, done_seen) = {
+        let mut state = shared.0.lock().unwrap();
+        (
+            std::mem::take(&mut state.out),
+            state.capped,
+            state.done_seen,
+        )
+    };
+
+    if timed_out {
+        return Err(ProbeError::Failed(format!(
+            "{name}: no reply within {} seconds",
+            spec.timeout.as_secs()
+        )));
+    }
+    if capped {
+        return Err(ProbeError::Failed(format!(
+            "{name}: output over the {} KB cap",
+            OUTPUT_CAP / 1024
+        )));
+    }
+    match status {
+        Some(status) if status.success() => Ok(out),
+        Some(_status) if done_seen || !out.is_empty() => Ok(out),
+        Some(status) => Err(ProbeError::Failed(format!(
+            "{name}: {}",
+            exit_description(&status)
+        ))),
+        None => Err(ProbeError::Failed(format!("{name}: did not finish"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ai-quota-probe-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_spec(program: &str, args: &[&str], input: ProbeInput, dir: &Path) -> ProbeSpec {
+        ProbeSpec {
+            program: PathBuf::from(program),
+            args: args.iter().map(OsString::from).collect(),
+            env: vec![(OsString::from("HOME"), dir.as_os_str().to_os_string())],
+            work_dir: dir.join("work"),
+            input,
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    #[test]
+    fn returns_stdout_with_a_clean_environment() {
+        let dir = temp_dir("env");
+        let spec = make_spec(
+            "/bin/sh",
+            &["-c", "printf '%s|%s|%s' \"$HOME\" \"$LANG\" \"$INHERITED\""],
+            ProbeInput::Null,
+            &dir,
+        );
+        std::env::set_var("INHERITED", "leaked");
+        let out = run(&spec).unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert_eq!(text, format!("{}|en_US.UTF-8|", dir.display()));
+        std::env::remove_var("INHERITED");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writes_stdin_bytes_then_closes() {
+        let dir = temp_dir("bytes");
+        let spec = make_spec("/bin/cat", &[], ProbeInput::Bytes(b"hello".to_vec()), &dir);
+        assert_eq!(run(&spec).unwrap(), b"hello");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interactive_stops_once_done() {
+        let dir = temp_dir("interactive");
+        let spec = make_spec(
+            "/bin/cat",
+            &[],
+            ProbeInput::Interactive {
+                bytes: b"ping".to_vec(),
+                done: |out| out.len() >= 4,
+            },
+            &dir,
+        );
+        let start = Instant::now();
+        let out = run(&spec).unwrap();
+        assert_eq!(out, b"ping");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeout_is_a_failure_and_is_quick() {
+        let dir = temp_dir("timeout");
+        let mut spec = make_spec("/bin/sh", &["-c", "sleep 30"], ProbeInput::Null, &dir);
+        spec.timeout = Duration::from_millis(300);
+        let start = Instant::now();
+        let result = run(&spec);
+        assert!(matches!(result, Err(ProbeError::Failed(_))));
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_over_the_cap_fails() {
+        let dir = temp_dir("cap");
+        let mut spec = make_spec(
+            "/bin/sh",
+            &["-c", "head -c 400000 /dev/zero"],
+            ProbeInput::Null,
+            &dir,
+        );
+        spec.timeout = Duration::from_secs(10);
+        let start = Instant::now();
+        let result = run(&spec);
+        assert!(matches!(result, Err(ProbeError::Failed(_))));
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nonzero_exit_keeps_stdout_for_the_parser() {
+        let dir = temp_dir("exit");
+        let spec = make_spec(
+            "/bin/sh",
+            &["-c", "printf x; exit 3"],
+            ProbeInput::Null,
+            &dir,
+        );
+        assert_eq!(run(&spec).unwrap(), b"x");
+
+        let spec = make_spec("/bin/sh", &["-c", "exit 3"], ProbeInput::Null, &dir);
+        assert!(matches!(run(&spec), Err(ProbeError::Failed(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_grandchild_cannot_hold_stdout_open() {
+        let dir = temp_dir("grandchild");
+        let mut spec = make_spec(
+            "/bin/sh",
+            &["-c", "sleep 10 & printf done"],
+            ProbeInput::Null,
+            &dir,
+        );
+        spec.timeout = Duration::from_secs(10);
+        let start = Instant::now();
+        let out = run(&spec).unwrap();
+        assert_eq!(out, b"done");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn creates_the_working_folder() {
+        let dir = temp_dir("cwd");
+        let spec = make_spec("/bin/sh", &["-c", "pwd"], ProbeInput::Null, &dir);
+        let out = run(&spec).unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert_eq!(text.trim(), dir.join("work").display().to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_program_is_a_failure() {
+        let dir = temp_dir("missing");
+        let spec = make_spec("/nonexistent/program", &[], ProbeInput::Null, &dir);
+        assert!(matches!(run(&spec), Err(ProbeError::Failed(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

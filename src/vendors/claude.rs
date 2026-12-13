@@ -1,14 +1,344 @@
+use std::ffi::OsString;
 use std::path::Path;
 
-use crate::model::{ProbeError, Quota};
-use crate::probe::{ProbeEnv, ProbeSpec};
+use serde_json::Value;
 
-// The API-key output shape for Quota::NoPlanLimits is unverified.
+use crate::model::{Label, Pool, ProbeError, Quota, Reset, Window};
+use crate::probe::{ProbeEnv, ProbeInput, ProbeSpec, TIMEOUT};
+use crate::timefmt::parse_claude_when;
 
-pub fn parse(_bytes: &[u8], _now: i64) -> Result<Quota, ProbeError> {
-    todo!()
+// The API-key output shape for Quota::NoPlanLimits is unverified: it is only
+// known that the reply mentions an API key and contains no quota line.
+pub const NOT_FREE: &str =
+    "Claude reads are paused: the last one was not free. Restart AI Quota to try again.";
+
+fn failed(reason: &str) -> ProbeError {
+    ProbeError::Failed(reason.to_string())
 }
 
-pub fn spec(_program: &Path, _env: &ProbeEnv) -> ProbeSpec {
-    todo!()
+fn number(value: Option<&Value>) -> Option<f64> {
+    value.and_then(Value::as_f64)
+}
+
+/// A plain percentage: digits with at most one decimal point, between 0 and 100.
+/// Anything else is refused rather than guessed at.
+fn parse_pct(text: &str) -> Option<f64> {
+    let mut dots = 0;
+    let mut digits = 0;
+    for byte in text.bytes() {
+        match byte {
+            b'0'..=b'9' => digits += 1,
+            b'.' => {
+                dots += 1;
+                if dots > 1 {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    let value: f64 = text.parse().ok()?;
+    if (0.0..=100.0).contains(&value) {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+/// Reads " 16% used · … · resets Dec 14 at 12am (Asia/Manila)".
+fn parse_tail(rest: &str, now: i64) -> Option<(f64, Reset)> {
+    let percent_end = rest.find('%')?;
+    let used = parse_pct(rest[..percent_end].trim())?;
+    let after = &rest[percent_end + 1..];
+    let resets = match after.find("resets ") {
+        Some(index) => {
+            let when = after[index + "resets ".len()..].trim();
+            if when.is_empty() {
+                Reset::Unknown
+            } else {
+                match parse_claude_when(when, now) {
+                    Some(at) => Reset::At(at),
+                    None => Reset::Text(when.to_string()),
+                }
+            }
+        }
+        None => Reset::Unknown,
+    };
+    Some((used, resets))
+}
+
+pub fn parse(bytes: &[u8], now: i64) -> Result<Quota, ProbeError> {
+    let value: Value =
+        serde_json::from_slice(bytes).map_err(|_| failed("Claude output is not JSON"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| failed("Claude output is not a JSON object"))?;
+
+    // Check that the read stayed free before trusting anything it says.
+    let turns = number(object.get("num_turns")).ok_or_else(|| failed("no num_turns in reply"))?;
+    let cost =
+        number(object.get("total_cost_usd")).ok_or_else(|| failed("no total_cost_usd in reply"))?;
+    if turns > 0.0 || cost > 0.0 {
+        return Err(ProbeError::NotFree(NOT_FREE.to_string()));
+    }
+    if object.get("is_error").and_then(Value::as_bool) == Some(true) {
+        return Err(failed("Claude reported an error"));
+    }
+
+    let result = object
+        .get("result")
+        .and_then(Value::as_str)
+        .ok_or_else(|| failed("no usage text in reply"))?;
+
+    let mut session: Option<(f64, Reset)> = None;
+    let mut week: Option<(f64, Reset)> = None;
+    let mut extras: Vec<(String, f64, Reset)> = Vec::new();
+
+    for line in result.lines() {
+        let line = line.trim();
+        if line.starts_with("What's contributing") {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("Current session:") {
+            session = Some(
+                parse_tail(rest, now)
+                    .ok_or_else(|| failed("could not read the session percent"))?,
+            );
+        } else if let Some(rest) = line.strip_prefix("Current week (all models):") {
+            week = Some(
+                parse_tail(rest, now).ok_or_else(|| failed("could not read the weekly percent"))?,
+            );
+        } else if let Some(rest) = line.strip_prefix("Current week (") {
+            // An extra window is shown in the menu but left out of the icon, and
+            // a line this parser does not understand is skipped.
+            let Some((label, tail)) = rest.split_once("):") else {
+                continue;
+            };
+            if let Some((used, resets)) = parse_tail(tail, now) {
+                extras.push((label.trim().to_string(), used, resets));
+            }
+        }
+    }
+
+    if session.is_none() && week.is_none() && extras.is_empty() {
+        let lower = result.to_lowercase();
+        if lower.contains("api key") || lower.contains("api usage billing") {
+            return Ok(Quota::NoPlanLimits);
+        }
+    }
+
+    let session = session.ok_or_else(|| failed("no session line in the usage text"))?;
+    let week = week.ok_or_else(|| failed("no all-models weekly line in the usage text"))?;
+
+    let window =
+        |label: Label, (used, resets): (f64, Reset), in_icon: bool| -> Result<Window, ProbeError> {
+            let left_pct = crate::model::left_from_used(used)
+                .ok_or_else(|| failed("the usage percent is not a number"))?;
+            Ok(Window {
+                label,
+                left_pct,
+                resets,
+                in_icon,
+            })
+        };
+
+    let mut windows = vec![
+        window(Label::FiveHour, session, true)?,
+        window(Label::Week, week, true)?,
+    ];
+    for (label, used, resets) in extras {
+        windows.push(window(Label::Other(label), (used, resets), false)?);
+    }
+
+    Ok(Quota::Pools {
+        pools: vec![Pool {
+            name: None,
+            windows,
+        }],
+        reset_credit: None,
+    })
+}
+
+pub fn spec(program: &Path, env: &ProbeEnv) -> ProbeSpec {
+    let args = [
+        "-p",
+        "/usage",
+        "--output-format",
+        "json",
+        "--no-session-persistence",
+        "--strict-mcp-config",
+        "--setting-sources",
+        "",
+    ];
+    ProbeSpec {
+        program: program.to_path_buf(),
+        args: args.iter().map(OsString::from).collect(),
+        env: vec![(OsString::from("HOME"), env.home.as_os_str().to_os_string())],
+        work_dir: env.work_dir.clone(),
+        input: ProbeInput::Null,
+        timeout: TIMEOUT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_186_000; // 2026-12-13T18:20:00Z
+
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/").to_string() + name)
+            .unwrap()
+    }
+
+    fn windows(quota: &Quota) -> &[Window] {
+        match quota {
+            Quota::Pools { pools, .. } => &pools[0].windows,
+            _ => panic!("expected pools, got {quota:?}"),
+        }
+    }
+
+    #[test]
+    fn real_output_is_read() {
+        let quota = parse(&fixture("claude.json"), NOW).unwrap();
+        let windows = windows(&quota);
+        assert_eq!(windows.len(), 2, "the usage notes below must be ignored");
+        assert_eq!(windows[0].label, Label::FiveHour);
+        assert_eq!(windows[0].left_pct, 84);
+        assert!(windows[0].in_icon);
+        assert_eq!(windows[0].resets, Reset::At(1_797_177_600));
+        assert_eq!(windows[1].label, Label::Week);
+        assert_eq!(windows[1].left_pct, 97);
+        assert!(windows[1].in_icon);
+        assert_eq!(windows[1].resets, Reset::At(1_797_613_200));
+        match &quota {
+            Quota::Pools { reset_credit, .. } => assert_eq!(*reset_credit, None),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn changed_wording_is_a_failed_read() {
+        let error = parse(&fixture("claude-changed-wording.json"), NOW).unwrap_err();
+        assert!(matches!(error, ProbeError::Failed(_)), "{error:?}");
+    }
+
+    #[test]
+    fn a_paid_read_stops_claude() {
+        let error = parse(&fixture("claude-not-free.json"), NOW).unwrap_err();
+        assert_eq!(error, ProbeError::NotFree(NOT_FREE.to_string()));
+    }
+
+    #[test]
+    fn an_api_key_has_no_plan_limits() {
+        assert_eq!(
+            parse(&fixture("claude-api-key.json"), NOW).unwrap(),
+            Quota::NoPlanLimits
+        );
+    }
+
+    #[test]
+    fn a_missing_counter_is_a_failed_read() {
+        let body = br#"{"is_error":false,"total_cost_usd":0,"result":"Current session: 1% used"}"#;
+        assert!(matches!(parse(body, NOW), Err(ProbeError::Failed(_))));
+        let body = br#"{"is_error":false,"num_turns":0,"result":"Current session: 1% used"}"#;
+        assert!(matches!(parse(body, NOW), Err(ProbeError::Failed(_))));
+    }
+
+    #[test]
+    fn an_error_reply_is_a_failed_read() {
+        let body = br#"{"is_error":true,"num_turns":0,"total_cost_usd":0,"result":"Current session: 1% used"}"#;
+        assert!(matches!(parse(body, NOW), Err(ProbeError::Failed(_))));
+        assert!(matches!(
+            parse(b"not json", NOW),
+            Err(ProbeError::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn a_bad_percent_is_refused_rather_than_guessed() {
+        for text in [
+            "Current session: 120% used",
+            "Current session: -5% used",
+            "Current session: lots% used",
+            "Current session: 1e2% used",
+        ] {
+            let body = format!(
+                r#"{{"is_error":false,"num_turns":0,"total_cost_usd":0,"result":"{text}\nCurrent week (all models): 3% used"}}"#
+            );
+            let error = parse(body.as_bytes(), NOW).unwrap_err();
+            assert!(
+                matches!(error, ProbeError::Failed(_)),
+                "{text} gave {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_decimal_percent_is_read() {
+        let body = br#"{"is_error":false,"num_turns":0,"total_cost_usd":0,"result":"Current session: 16.5% used\nCurrent week (all models): 3% used"}"#;
+        let quota = parse(body, NOW).unwrap();
+        assert_eq!(windows(&quota)[0].left_pct, 84);
+    }
+
+    #[test]
+    fn extra_week_lines_are_shown_but_kept_out_of_the_icon() {
+        let body = r#"{"is_error":false,"num_turns":0,"total_cost_usd":0,"result":"Current session: 16% used · resets Dec 14 at 12am (Asia/Manila)\nCurrent week (all models): 3% used · resets Dec 19 at 1am (Asia/Manila)\nCurrent week (Fable): 42% used · resets Dec 18 at 9pm (Asia/Manila)\nCurrent week (Broken): nope\n\nWhat's contributing to your usage?\nCurrent week (Ghost): 1% used"}"#.as_bytes();
+        let quota = parse(body, NOW).unwrap();
+        let windows = windows(&quota);
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[2].label, Label::Other("Fable".to_string()));
+        assert_eq!(windows[2].left_pct, 58);
+        assert!(!windows[2].in_icon);
+        assert_eq!(windows[0].resets, Reset::At(1_797_177_600));
+    }
+
+    #[test]
+    fn a_missing_reset_stays_unknown() {
+        let body = br#"{"is_error":false,"num_turns":0,"total_cost_usd":0,"result":"Current session: 16% used\nCurrent week (all models): 3% used"}"#;
+        let quota = parse(body, NOW).unwrap();
+        assert_eq!(windows(&quota)[0].resets, Reset::Unknown);
+    }
+
+    #[test]
+    fn an_unparseable_reset_keeps_its_text() {
+        let body = r#"{"is_error":false,"num_turns":0,"total_cost_usd":0,"result":"Current session: 16% used · resets soon-ish\nCurrent week (all models): 3% used · resets Dec 19 at 1am (Asia/Manila)"}"#.as_bytes();
+        let quota = parse(body, NOW).unwrap();
+        assert_eq!(
+            windows(&quota)[0].resets,
+            Reset::Text("soon-ish".to_string())
+        );
+    }
+
+    #[test]
+    fn the_spec_keeps_the_exact_flags() {
+        let env = ProbeEnv {
+            home: std::path::PathBuf::from("/Users/user"),
+            work_dir: std::path::PathBuf::from("/tmp/work"),
+        };
+        let spec = spec(Path::new("/usr/local/bin/claude"), &env);
+        let args: Vec<String> = spec
+            .args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "-p",
+                "/usage",
+                "--output-format",
+                "json",
+                "--no-session-persistence",
+                "--strict-mcp-config",
+                "--setting-sources",
+                "",
+            ]
+        );
+        assert_eq!(spec.timeout, TIMEOUT);
+        assert!(matches!(spec.input, ProbeInput::Null));
+    }
 }

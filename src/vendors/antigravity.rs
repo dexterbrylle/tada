@@ -1,12 +1,236 @@
+use std::ffi::OsString;
 use std::path::Path;
 
-use crate::model::{ProbeError, Quota};
-use crate::probe::{ProbeEnv, ProbeSpec};
+use serde_json::Value;
 
-pub fn parse(_bytes: &[u8]) -> Result<Quota, ProbeError> {
-    todo!()
+use crate::model::{Label, Pool, ProbeError, Quota, Reset, Window};
+use crate::probe::{ProbeEnv, ProbeInput, ProbeSpec, TIMEOUT};
+use crate::timefmt::parse_rfc3339;
+
+fn failed(reason: &str) -> ProbeError {
+    ProbeError::Failed(reason.to_string())
 }
 
-pub fn spec(_program: &Path, _env: &ProbeEnv) -> ProbeSpec {
-    todo!()
+/// "Gemini Models" and "Gemini MODELS" both become "Gemini".
+fn pool_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.to_lowercase().ends_with(" models") {
+        trimmed[..trimmed.len() - " models".len()]
+            .trim_end()
+            .to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn parse(bytes: &[u8]) -> Result<Quota, ProbeError> {
+    let value: Value =
+        serde_json::from_slice(bytes).map_err(|_| failed("Antigravity output is not JSON"))?;
+
+    if let Some(status) = value.get("status").and_then(Value::as_str) {
+        if !status.eq_ignore_ascii_case("success") {
+            return Err(failed("Antigravity did not return a usage report"));
+        }
+    }
+
+    let groups = value
+        .pointer("/command/data/groups")
+        .and_then(Value::as_array)
+        .ok_or_else(|| failed("Antigravity output has no usage groups"))?;
+
+    let mut pools = Vec::with_capacity(groups.len());
+    for group in groups {
+        let name = group
+            .get("name")
+            .and_then(Value::as_str)
+            .map(pool_name)
+            .filter(|name| !name.is_empty());
+
+        let mut five_hour: Option<Window> = None;
+        let mut week: Option<Window> = None;
+        let buckets = group
+            .get("buckets")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for bucket in buckets {
+            // A disabled bucket still reports a full fraction, so check it first.
+            if bucket
+                .get("disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let label = match bucket.get("window").and_then(Value::as_str) {
+                Some("5h") => Label::FiveHour,
+                Some("weekly") => Label::Week,
+                _ => continue,
+            };
+            let fraction = bucket
+                .get("remaining_fraction")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| failed("an Antigravity window has no remaining fraction"))?;
+            let left_pct = crate::model::left_from_fraction(fraction)
+                .ok_or_else(|| failed("an Antigravity window has an unreadable fraction"))?;
+            let resets = match bucket
+                .get("reset_time")
+                .and_then(Value::as_str)
+                .and_then(parse_rfc3339)
+            {
+                Some(at) => Reset::At(at),
+                None => Reset::Unknown,
+            };
+            let window = Window {
+                label,
+                left_pct,
+                resets,
+                in_icon: true,
+            };
+            // The JSON lists weekly first; the menu wants 5-hour first.
+            match window.label {
+                Label::FiveHour if five_hour.is_none() => five_hour = Some(window),
+                Label::Week if week.is_none() => week = Some(window),
+                _ => {}
+            }
+        }
+
+        let mut windows = Vec::with_capacity(2);
+        if let Some(window) = five_hour {
+            windows.push(window);
+        }
+        if let Some(window) = week {
+            windows.push(window);
+        }
+        if !windows.is_empty() {
+            pools.push(Pool { name, windows });
+        }
+    }
+
+    if pools.is_empty() {
+        return Err(failed("Antigravity reported no active windows"));
+    }
+
+    Ok(Quota::Pools {
+        pools,
+        reset_credit: None,
+    })
+}
+
+pub fn spec(program: &Path, env: &ProbeEnv) -> ProbeSpec {
+    ProbeSpec {
+        program: program.to_path_buf(),
+        args: vec![OsString::from("usage"), OsString::from("--json")],
+        env: vec![(OsString::from("HOME"), env.home.as_os_str().to_os_string())],
+        work_dir: env.work_dir.clone(),
+        input: ProbeInput::Null,
+        timeout: TIMEOUT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{pool_value, vendor_value};
+
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/").to_string() + name)
+            .unwrap()
+    }
+
+    fn pools(quota: &Quota) -> &[Pool] {
+        match quota {
+            Quota::Pools { pools, .. } => pools,
+            _ => panic!("expected pools, got {quota:?}"),
+        }
+    }
+
+    #[test]
+    fn real_output_is_read() {
+        let quota = parse(&fixture("antigravity.json")).unwrap();
+        let pools = pools(&quota);
+        assert_eq!(pools.len(), 2);
+
+        assert_eq!(pools[0].name.as_deref(), Some("Gemini"));
+        let gemini = &pools[0].windows;
+        assert_eq!(gemini.len(), 2);
+        // 5-hour first, even though the JSON lists weekly first.
+        assert_eq!(gemini[0].label, Label::FiveHour);
+        assert_eq!(gemini[0].left_pct, 80);
+        assert_eq!(gemini[0].resets, Reset::At(1_797_185_237));
+        assert_eq!(gemini[1].label, Label::Week);
+        assert_eq!(gemini[1].left_pct, 90);
+        assert_eq!(gemini[1].resets, Reset::At(1_797_740_037));
+        assert_eq!(pool_value(&pools[0]), Some(80));
+
+        assert_eq!(pools[1].name.as_deref(), Some("Claude and GPT"));
+        let third_party = &pools[1].windows;
+        // The disabled 5-hour window is dropped.
+        assert_eq!(third_party.len(), 1);
+        assert_eq!(third_party[0].label, Label::Week);
+        assert_eq!(third_party[0].left_pct, 0);
+        assert_eq!(pool_value(&pools[1]), Some(0));
+
+        // The bar shows the best pool, not the worst, and a pool is its lowest window.
+        assert_eq!(vendor_value(&quota), Some(80));
+    }
+
+    #[test]
+    fn disabled_windows_are_dropped_before_values_are_taken() {
+        let quota = parse(&fixture("antigravity-disabled.json")).unwrap();
+        let pools = pools(&quota);
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].name.as_deref(), Some("Gemini"));
+        assert_eq!(pools[0].windows.len(), 1);
+        assert_eq!(pools[0].windows[0].label, Label::Week);
+        // 0.001 of the window left is a real sliver, so it must not read 0%.
+        assert_eq!(pools[0].windows[0].left_pct, 1);
+        assert_eq!(pools[0].windows[0].resets, Reset::At(1_797_740_037));
+    }
+
+    #[test]
+    fn a_broken_report_is_a_failed_read() {
+        assert!(matches!(parse(b"not json"), Err(ProbeError::Failed(_))));
+        assert!(matches!(
+            parse(br#"{"status":"ERROR"}"#),
+            Err(ProbeError::Failed(_))
+        ));
+        assert!(matches!(
+            parse(br#"{"status":"SUCCESS","command":{"data":{"groups":[]}}}"#),
+            Err(ProbeError::Failed(_))
+        ));
+        assert!(matches!(
+            parse(br#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","disabled":true,"remaining_fraction":1}]}]}}}"#),
+            Err(ProbeError::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn a_missing_fraction_is_refused() {
+        let body = br#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini","buckets":[{"window":"weekly"}]}]}}}"#;
+        assert!(matches!(parse(body), Err(ProbeError::Failed(_))));
+    }
+
+    #[test]
+    fn pool_names_lose_the_models_suffix() {
+        assert_eq!(pool_name("Gemini Models"), "Gemini");
+        assert_eq!(pool_name("Gemini MODELS"), "Gemini");
+        assert_eq!(pool_name("Claude and GPT models"), "Claude and GPT");
+        assert_eq!(pool_name("Models"), "Models");
+        assert_eq!(pool_name("Gemini"), "Gemini");
+    }
+
+    #[test]
+    fn the_spec_runs_the_json_usage_command() {
+        let env = ProbeEnv {
+            home: std::path::PathBuf::from("/Users/user"),
+            work_dir: std::path::PathBuf::from("/tmp/work"),
+        };
+        let spec = spec(Path::new("/usr/local/bin/agy"), &env);
+        assert_eq!(
+            spec.args,
+            vec![OsString::from("usage"), OsString::from("--json")]
+        );
+        assert!(matches!(spec.input, ProbeInput::Null));
+    }
 }
