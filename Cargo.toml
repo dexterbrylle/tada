@@ -1,0 +1,78 @@
+[package]
+name = "ai-quota"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "ai_quota"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ai-quota"
+path = "src/main.rs"
+
+[dependencies]
+objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSAccessibility",
+    "NSAccessibilityConstants",
+    "NSAccessibilityProtocols",
+    "NSAppearance",
+    "NSApplication",
+    "NSAttributedString",
+    "NSBezierPath",
+    "NSBitmapImageRep",
+    "NSButton",
+    "NSCell",
+    "NSColor",
+    "NSControl",
+    "NSEvent",
+    "NSFont",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageRep",
+    "NSMenu",
+    "NSMenuItem",
+    "NSProgressIndicator",
+    "NSResponder",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSStringDrawing",
+    "NSTrackingArea",
+    "NSView",
+    "NSWorkspace",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "NSArray",
+    "NSAttributedString",
+    "NSCalendar",
+    "NSDate",
+    "NSDateFormatter",
+    "NSDictionary",
+    "NSError",
+    "NSGeometry",
+    "NSLocale",
+    "NSNotification",
+    "NSObject",
+    "NSObjCRuntime",
+    "NSRunLoop",
+    "NSString",
+    "NSTimeZone",
+    "NSTimer",
+] }
+objc2-service-management = { version = "0.3.2", default-features = false, features = ["std", "SMAppService"] }
+block2 = "0.6.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
