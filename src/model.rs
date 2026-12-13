@@ -131,6 +131,92 @@ pub fn vendor_value(quota: &Quota) -> Option<u8> {
     five_hour.or_else(|| pools.iter().filter_map(pool_value).max())
 }
 
+/// The `in_icon` window that produced [`vendor_value`]. Ties go to the
+/// earliest known reset; a window with a known reset beats one without.
+pub fn limiting_window(quota: &Quota) -> Option<&Window> {
+    let value = vendor_value(quota)?;
+    let pools = match quota {
+        Quota::Pools { pools, .. } => pools,
+        Quota::Balance { .. } | Quota::NoPlanLimits => return None,
+    };
+    let five_hour: Vec<&Window> = pools
+        .iter()
+        .flat_map(icon_windows)
+        .filter(|window| window.label == Label::FiveHour && window.left_pct == value)
+        .collect();
+    let candidates: Vec<&Window> = if five_hour.is_empty() {
+        pools
+            .iter()
+            .filter(|pool| pool_value(pool) == Some(value))
+            .flat_map(icon_windows)
+            .filter(|window| window.left_pct == value)
+            .collect()
+    } else {
+        five_hour
+    };
+    earliest_reset(candidates)
+}
+
+fn earliest_reset(windows: Vec<&Window>) -> Option<&Window> {
+    let mut best: Option<&Window> = None;
+    for window in windows {
+        let replace = match (best, &window.resets) {
+            (None, _) => true,
+            (Some(best), Reset::At(at)) => match &best.resets {
+                Reset::At(best_at) => at < best_at,
+                _ => true,
+            },
+            (Some(_), _) => false,
+        };
+        if replace {
+            best = Some(window);
+        }
+    }
+    best
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Disclosure {
+    #[default]
+    Collapsed,
+    Single(Vendor),
+    All,
+}
+
+impl Disclosure {
+    pub fn toggle_vendor(self, vendor: Vendor) -> Self {
+        match self {
+            Self::Single(open) if open == vendor => Self::Collapsed,
+            _ => Self::Single(vendor),
+        }
+    }
+
+    pub fn toggle_all(self) -> Self {
+        match self {
+            Self::All => Self::Collapsed,
+            _ => Self::All,
+        }
+    }
+}
+
+/// The detail rows to show, in row order. Errors and no-plan-limits rows are
+/// always shown, because they have no gauge column to carry the information.
+pub fn detail_vendors(rows: &[Row], disclosure: Disclosure) -> Vec<Vendor> {
+    rows.iter()
+        .filter(|row| {
+            let always = row.error.is_some()
+                || row
+                    .last_good
+                    .as_ref()
+                    .is_some_and(|reading| reading.quota == Quota::NoPlanLimits);
+            always
+                || matches!(disclosure, Disclosure::All)
+                || disclosure == Disclosure::Single(row.vendor)
+        })
+        .map(|row| row.vendor)
+        .collect()
+}
+
 pub fn is_low_pct(pct: u8) -> bool {
     (1..=14).contains(&pct)
 }
@@ -546,5 +632,213 @@ mod tests {
         );
         row.error = None;
         assert_eq!(error_line(&row), None);
+    }
+
+    fn resets(label: Label, left_pct: u8, resets: Reset) -> Window {
+        Window {
+            label,
+            left_pct,
+            resets,
+            in_icon: true,
+        }
+    }
+
+    fn quota(pools: Vec<Pool>) -> Quota {
+        Quota::Pools {
+            pools,
+            reset_credit: None,
+        }
+    }
+
+    #[test]
+    fn the_limiting_window_is_the_five_hour_window() {
+        let five_hour = resets(Label::FiveHour, 60, Reset::At(300));
+        let weekly = resets(Label::Week, 90, Reset::At(100));
+        let q = quota(vec![
+            Pool {
+                name: None,
+                windows: vec![five_hour.clone(), weekly],
+            },
+            Pool {
+                name: None,
+                windows: vec![resets(Label::Week, 20, Reset::At(50))],
+            },
+        ]);
+        assert_eq!(limiting_window(&q), Some(&five_hour));
+    }
+
+    #[test]
+    fn a_tie_in_the_five_hour_window_takes_the_earliest_reset() {
+        let late = resets(Label::FiveHour, 50, Reset::At(300));
+        let early = resets(Label::FiveHour, 50, Reset::At(200));
+        let q = quota(vec![
+            Pool {
+                name: Some("Gemini".into()),
+                windows: vec![late, resets(Label::Week, 10, Reset::At(10))],
+            },
+            Pool {
+                name: Some("Claude and GPT".into()),
+                windows: vec![early.clone(), resets(Label::Week, 5, Reset::At(1))],
+            },
+        ]);
+        assert_eq!(vendor_value(&q), Some(50));
+        assert_eq!(limiting_window(&q), Some(&early));
+    }
+
+    #[test]
+    fn a_known_reset_beats_an_unknown_one_and_missing_resets_keep_the_first() {
+        let unknown = resets(Label::FiveHour, 80, Reset::Unknown);
+        let known = resets(Label::FiveHour, 80, Reset::At(1_000));
+        let q = quota(vec![Pool {
+            name: None,
+            windows: vec![unknown, known.clone()],
+        }]);
+        assert_eq!(limiting_window(&q), Some(&known));
+
+        let first = resets(Label::FiveHour, 80, Reset::Text("soon".into()));
+        let second = resets(Label::FiveHour, 80, Reset::Unknown);
+        let q = quota(vec![Pool {
+            name: None,
+            windows: vec![first.clone(), second],
+        }]);
+        assert_eq!(limiting_window(&q), Some(&first));
+    }
+
+    #[test]
+    fn a_vendor_without_a_five_hour_window_uses_the_best_pools_windows() {
+        let best = resets(Label::Week, 40, Reset::At(300));
+        let q = quota(vec![
+            Pool {
+                name: None,
+                windows: vec![resets(Label::Week, 12, Reset::At(10))],
+            },
+            Pool {
+                name: None,
+                windows: vec![resets(Label::Week, 40, Reset::At(500)), best.clone()],
+            },
+        ]);
+        assert_eq!(vendor_value(&q), Some(40));
+        assert_eq!(limiting_window(&q), Some(&best));
+    }
+
+    #[test]
+    fn windows_outside_the_bar_are_never_the_limiting_window() {
+        let shown = resets(Label::Week, 60, Reset::At(90));
+        let q = quota(vec![Pool {
+            name: None,
+            windows: vec![
+                Window {
+                    in_icon: false,
+                    ..resets(Label::FiveHour, 100, Reset::At(1))
+                },
+                Window {
+                    in_icon: false,
+                    ..resets(Label::Week, 5, Reset::At(2))
+                },
+                shown.clone(),
+            ],
+        }]);
+        assert_eq!(vendor_value(&q), Some(60));
+        assert_eq!(limiting_window(&q), Some(&shown));
+    }
+
+    #[test]
+    fn balance_and_no_plan_limits_have_no_limiting_window() {
+        assert_eq!(
+            limiting_window(&Quota::Balance {
+                cents: 301,
+                available: true
+            }),
+            None
+        );
+        assert_eq!(limiting_window(&Quota::NoPlanLimits), None);
+        assert_eq!(limiting_window(&quota(Vec::new())), None);
+    }
+
+    #[test]
+    fn disclosure_toggles() {
+        let collapsed = Disclosure::default();
+        assert_eq!(collapsed, Disclosure::Collapsed);
+        assert_eq!(
+            collapsed.toggle_vendor(Vendor::Claude),
+            Disclosure::Single(Vendor::Claude)
+        );
+        assert_eq!(collapsed.toggle_all(), Disclosure::All);
+
+        let single = Disclosure::Single(Vendor::Claude);
+        assert_eq!(single.toggle_vendor(Vendor::Claude), Disclosure::Collapsed);
+        assert_eq!(
+            single.toggle_vendor(Vendor::Codex),
+            Disclosure::Single(Vendor::Codex)
+        );
+        assert_eq!(single.toggle_all(), Disclosure::All);
+
+        assert_eq!(
+            Disclosure::All.toggle_vendor(Vendor::DeepSeek),
+            Disclosure::Single(Vendor::DeepSeek)
+        );
+        assert_eq!(Disclosure::All.toggle_all(), Disclosure::Collapsed);
+    }
+
+    fn detail_rows() -> Vec<Row> {
+        vec![
+            Row {
+                vendor: Vendor::Claude,
+                last_good: Some(reading(
+                    quota(vec![Pool {
+                        name: None,
+                        windows: vec![resets(Label::FiveHour, 90, Reset::Unknown)],
+                    }]),
+                    Duration::from_secs(0),
+                )),
+                error: None,
+            },
+            Row {
+                vendor: Vendor::Codex,
+                last_good: None,
+                error: Some(ProbeError::Failed("exit 1".into())),
+            },
+            Row {
+                vendor: Vendor::Antigravity,
+                last_good: Some(reading(Quota::NoPlanLimits, Duration::from_secs(0))),
+                error: None,
+            },
+            Row {
+                vendor: Vendor::DeepSeek,
+                last_good: None,
+                error: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn collapsed_details_keep_errors_and_rows_without_a_gauge() {
+        assert_eq!(
+            detail_vendors(&detail_rows(), Disclosure::Collapsed),
+            [Vendor::Codex, Vendor::Antigravity]
+        );
+    }
+
+    #[test]
+    fn single_details_add_the_chosen_vendor_in_row_order() {
+        let rows = detail_rows();
+        assert_eq!(
+            detail_vendors(&rows, Disclosure::Single(Vendor::Claude)),
+            [Vendor::Claude, Vendor::Codex, Vendor::Antigravity]
+        );
+        assert_eq!(
+            detail_vendors(&rows, Disclosure::Single(Vendor::DeepSeek)),
+            [Vendor::Codex, Vendor::Antigravity, Vendor::DeepSeek]
+        );
+        assert_eq!(
+            detail_vendors(&detail_rows()[..2], Disclosure::Single(Vendor::DeepSeek)),
+            [Vendor::Codex]
+        );
+    }
+
+    #[test]
+    fn all_details_list_every_row_in_order() {
+        assert_eq!(detail_vendors(&detail_rows(), Disclosure::All), Vendor::ALL);
+        assert!(detail_vendors(&[], Disclosure::All).is_empty());
     }
 }

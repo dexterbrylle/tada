@@ -1,7 +1,7 @@
 use objc2::rc::autoreleasepool;
 use objc2_foundation::{NSDate, NSString, NSTimeZone};
 
-use crate::model::{Reset, ResetCredit};
+use crate::model::{self, Quota, Reset, ResetCredit, Row};
 
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -326,6 +326,23 @@ pub fn hhmm(t: i64) -> String {
     format!("{hour:02}:{minute:02}")
 }
 
+/// Third gauge caption line: why the number is what it is, or when it resets.
+pub fn gauge_caption(row: &Row, now: i64) -> String {
+    if row.error.is_some() {
+        return "Read failed".to_string();
+    }
+    let Some(reading) = &row.last_good else {
+        return String::new();
+    };
+    match &reading.quota {
+        Quota::Balance { .. } => "Prepaid".to_string(),
+        Quota::Pools { .. } => model::limiting_window(&reading.quota)
+            .map(|window| reset_text(&window.resets, now))
+            .unwrap_or_default(),
+        Quota::NoPlanLimits => String::new(),
+    }
+}
+
 pub fn day_month(t: i64) -> String {
     let (_, month, day, _, _, _, _) = local_fields(t);
     format!("{} {}", day, MONTHS[month as usize - 1])
@@ -610,5 +627,108 @@ mod tests {
             }),
             "3 free resets"
         );
+    }
+
+    const GAUGE_NOW: i64 = 1_800_000_000;
+
+    fn caption_row(vendor: crate::model::Vendor, quota: Quota) -> Row {
+        Row {
+            vendor,
+            last_good: Some(crate::model::Reading {
+                quota,
+                read_at: std::time::SystemTime::now(),
+            }),
+            error: None,
+        }
+    }
+
+    fn gauge_pool(windows: Vec<crate::model::Window>) -> Quota {
+        Quota::Pools {
+            pools: vec![crate::model::Pool {
+                name: None,
+                windows,
+            }],
+            reset_credit: None,
+        }
+    }
+
+    #[test]
+    fn a_failed_gauge_says_so_even_without_a_reading() {
+        use crate::model::{ProbeError, Vendor};
+        let mut row = caption_row(
+            Vendor::Claude,
+            gauge_pool(vec![crate::model::Window {
+                label: crate::model::Label::FiveHour,
+                left_pct: 90,
+                resets: Reset::At(GAUGE_NOW + 3600),
+                in_icon: true,
+            }]),
+        );
+        row.error = Some(ProbeError::Failed("exit 1".into()));
+        assert_eq!(gauge_caption(&row, GAUGE_NOW), "Read failed");
+        row.last_good = None;
+        assert_eq!(gauge_caption(&row, GAUGE_NOW), "Read failed");
+    }
+
+    #[test]
+    fn a_gauge_caption_reads_the_quota_kind() {
+        use crate::model::Vendor;
+        assert_eq!(
+            gauge_caption(
+                &Row {
+                    vendor: Vendor::Claude,
+                    last_good: None,
+                    error: None
+                },
+                GAUGE_NOW
+            ),
+            ""
+        );
+        assert_eq!(
+            gauge_caption(
+                &caption_row(
+                    Vendor::DeepSeek,
+                    Quota::Balance {
+                        cents: 301,
+                        available: true
+                    }
+                ),
+                GAUGE_NOW
+            ),
+            "Prepaid"
+        );
+        assert_eq!(
+            gauge_caption(&caption_row(Vendor::Codex, Quota::NoPlanLimits), GAUGE_NOW),
+            ""
+        );
+    }
+
+    #[test]
+    fn a_pool_caption_counts_down_the_limiting_window() {
+        use crate::model::{Label, Vendor, Window};
+        let window = |pct, resets| Window {
+            label: Label::FiveHour,
+            left_pct: pct,
+            resets,
+            in_icon: true,
+        };
+        let row = caption_row(
+            Vendor::Claude,
+            gauge_pool(vec![window(90, Reset::At(GAUGE_NOW + 2 * 3600))]),
+        );
+        assert_eq!(gauge_caption(&row, GAUGE_NOW), "2h 00m");
+
+        // Two windows tie on value: the earliest reset is the one shown.
+        let row = caption_row(
+            Vendor::Codex,
+            gauge_pool(vec![
+                window(50, Reset::At(GAUGE_NOW + 7200)),
+                window(50, Reset::At(GAUGE_NOW + 3600)),
+            ]),
+        );
+        assert_eq!(gauge_caption(&row, GAUGE_NOW), "1h 00m");
+
+        let row = caption_row(Vendor::Codex, gauge_pool(vec![window(50, Reset::Unknown)]));
+        assert_eq!(gauge_caption(&row, GAUGE_NOW), "");
     }
 }

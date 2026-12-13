@@ -50,6 +50,41 @@ pub fn value_text(pct: u8) -> String {
     }
 }
 
+/// The interaction state a menu preview must show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Preview {
+    pub disclosure: model::Disclosure,
+    pub hovered: Option<Vendor>,
+    pub toggle_hovered: bool,
+}
+
+/// One visible part of the custom menu content, in display order (columns first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Column(Vendor),
+    Detail(Vendor),
+    Toggle,
+    Empty,
+}
+
+/// Size of the custom menu content and the frame of every visible part, in
+/// points, with a top-left origin.
+pub fn preview_layout(
+    rows: &[Row],
+    now: SystemTime,
+    preview: &Preview,
+) -> (NSSize, Vec<(Part, NSRect)>) {
+    let _ = (rows, now, preview);
+    todo!()
+}
+
+/// Draws the same content as the live menu, with no background. Works on any
+/// thread, like [`icon::image`].
+pub fn preview(rows: &[Row], now: SystemTime, preview: &Preview) -> Retained<NSImage> {
+    let _ = (rows, now, preview);
+    todo!()
+}
+
 pub(crate) fn unix_seconds(time: SystemTime) -> i64 {
     match time.duration_since(UNIX_EPOCH) {
         Ok(duration) => duration.as_secs() as i64,
