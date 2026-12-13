@@ -2,8 +2,7 @@ use std::time::SystemTime;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSBezierPath, NSColor, NSImage, NSView};
+use objc2_app_kit::{NSBezierPath, NSColor, NSImage};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 use crate::model::{self, Quota, Row, Vendor};
@@ -116,51 +115,34 @@ pub fn layout(slots: &[Slot]) -> Layout {
     }
 }
 
-define_class!(
-    #[unsafe(super(NSView))]
-    #[thread_kind = MainThreadOnly]
-    #[ivars = Layout]
-    struct IconView;
-
-    impl IconView {
-        #[unsafe(method(allowsVibrancy))]
-        fn allows_vibrancy(&self) -> bool { true }
-
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _: NSRect) {
-            for shape in &self.ivars().shapes {
-                let inset = shape.stroke / 2.0;
-                let rect = NSRect::new(
-                    NSPoint::new(shape.x + inset, shape.y + inset),
-                    NSSize::new(shape.w - shape.stroke, shape.h - shape.stroke),
-                );
-                let path = match shape.kind {
-                    ShapeKind::Dot | ShapeKind::Ring => NSBezierPath::bezierPathWithOvalInRect(rect),
-                    _ => NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                        rect, shape.radius, shape.radius,
-                    ),
-                };
-                NSColor::blackColor().colorWithAlphaComponent(shape.alpha).set();
-                if shape.stroke > 0.0 {
-                    path.setLineWidth(shape.stroke);
-                    path.stroke();
-                } else {
-                    path.fill();
-                }
-            }
-        }
-    }
-);
-
 pub fn image(slots: &[Slot]) -> Retained<NSImage> {
-    let mtm = MainThreadMarker::new().expect("icon image requires the AppKit main thread");
     let layout = layout(slots);
     let size = NSSize::new(layout.width, layout.height);
-    let bounds = NSRect::new(NSPoint::ZERO, size);
-    let view: Retained<IconView> =
-        unsafe { msg_send![super(IconView::alloc(mtm).set_ivars(layout)), initWithFrame: bounds] };
-    let draw = RcBlock::new(move |dirty| {
-        view.drawRect(dirty);
+    let draw = RcBlock::new(move |_: NSRect| {
+        for shape in &layout.shapes {
+            let inset = shape.stroke / 2.0;
+            let rect = NSRect::new(
+                NSPoint::new(shape.x + inset, shape.y + inset),
+                NSSize::new(shape.w - shape.stroke, shape.h - shape.stroke),
+            );
+            let path = match shape.kind {
+                ShapeKind::Dot | ShapeKind::Ring => NSBezierPath::bezierPathWithOvalInRect(rect),
+                _ => NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    rect,
+                    shape.radius,
+                    shape.radius,
+                ),
+            };
+            NSColor::blackColor()
+                .colorWithAlphaComponent(shape.alpha)
+                .set();
+            if shape.stroke > 0.0 {
+                path.setLineWidth(shape.stroke);
+                path.stroke();
+            } else {
+                path.fill();
+            }
+        }
         true.into()
     });
     let image = NSImage::imageWithSize_flipped_drawingHandler(size, false, &draw);
@@ -171,6 +153,19 @@ pub fn image(slots: &[Slot]) -> Retained<NSImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_image_can_be_created_off_the_main_thread() {
+        std::thread::spawn(|| {
+            objc2::rc::autoreleasepool(|_| {
+                let image = image(&[Slot::Bar(80), Slot::Ring]);
+                assert!(image.isTemplate());
+                assert_eq!(image.size(), NSSize::new(10.0, 14.0));
+            });
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn icon_empty_dashboard_and_api_key_exclusion() {

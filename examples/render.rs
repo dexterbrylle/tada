@@ -225,10 +225,18 @@ fn render(out: &Path, scenario: Scenario, dark: bool, mtm: MainThreadMarker) -> 
                 true,
             )
             .and_then(|()| {
+                let menu = menu::preview_image(mtm, &rows, now);
                 write_png(
                     &out.join(format!("{prefix}-menu.png")),
-                    &menu::preview_image(mtm, &rows, now),
+                    &menu,
                     2.0,
+                    dark,
+                    false,
+                )?;
+                write_png(
+                    &out.join(format!("{prefix}-menu-1x.png")),
+                    &menu,
+                    1.0,
                     dark,
                     false,
                 )

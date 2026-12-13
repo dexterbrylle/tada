@@ -1,10 +1,15 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use block2::RcBlock;
@@ -14,8 +19,8 @@ use objc2::{define_class, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff,
     NSControlStateValueOn, NSEventModifierFlags, NSEventTrackingRunLoopMode, NSMenu,
-    NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusBarButton, NSVariableStatusItemLength,
-    NSWorkspace, NSWorkspaceDidWakeNotification,
+    NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusBarButton, NSStatusItem,
+    NSVariableStatusItemLength, NSWorkspace, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{NSNotification, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer};
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
@@ -23,9 +28,14 @@ use objc2_service_management::{SMAppService, SMAppServiceStatus};
 use crate::icon::{self, Slot};
 use crate::menu::{self, MenuContent};
 use crate::model::{self, Row, Vendor};
+use crate::probe::{self, Cancellation};
 use crate::refresh::{self, Event, Refresher, Trigger};
 
+type StateAction = Box<dyn FnOnce(&mut State, MainThreadMarker)>;
+
 thread_local! {
+    static DEFERRED: Cell<bool> = const { Cell::new(false) };
+    static PENDING: RefCell<VecDeque<StateAction>> = const { RefCell::new(VecDeque::new()) };
     static APP: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
@@ -35,11 +45,27 @@ extern "C" {
     fn CFRunLoopAddCommonMode(run_loop: *mut c_void, mode: *const c_void);
     fn CFRunLoopPerformBlock(run_loop: *mut c_void, mode: *const c_void, block: *const c_void);
     fn CFRunLoopWakeUp(run_loop: *mut c_void);
+    fn CFRunLoopAddSource(run_loop: *mut c_void, source: *mut c_void, mode: *const c_void);
+    fn CFFileDescriptorCreate(
+        allocator: *const c_void,
+        fd: i32,
+        close_on_invalidate: u8,
+        callback: extern "C" fn(*mut c_void, usize, *mut c_void),
+        context: *const c_void,
+    ) -> *mut c_void;
+    fn CFFileDescriptorCreateRunLoopSource(
+        allocator: *const c_void,
+        descriptor: *mut c_void,
+        order: isize,
+    ) -> *mut c_void;
+    fn CFFileDescriptorEnableCallBacks(descriptor: *mut c_void, flags: usize);
+    fn CFFileDescriptorInvalidate(descriptor: *mut c_void);
+    fn CFRelease(object: *const c_void);
     static kCFRunLoopCommonModes: *const c_void;
 }
 
 fn on_main(action: impl Fn() + Send + 'static) {
-    let block = RcBlock::new(action);
+    let block = RcBlock::new(move || autoreleasepool(|_| action()));
     // Core Foundation copies the block and delivers it on the main run loop.
     unsafe {
         let main = CFRunLoopGetMain();
@@ -48,13 +74,36 @@ fn on_main(action: impl Fn() + Send + 'static) {
     }
 }
 
-fn with_state(action: impl FnOnce(&mut State, MainThreadMarker)) {
+fn with_state(action: impl FnOnce(&mut State, MainThreadMarker) + 'static) {
+    PENDING.with_borrow_mut(|pending| pending.push_back(Box::new(action)));
+    if !DEFERRED.get() {
+        drain_actions();
+    }
+}
+
+fn drain_actions() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    APP.with_borrow_mut(|state| {
-        if let Some(state) = state {
-            action(state, mtm);
+    APP.with(|cell| {
+        let Ok(mut state) = cell.try_borrow_mut() else {
+            return;
+        };
+        // Only process the actions already queued. Reentrant callbacks append
+        // to the queue and run after AppKit returns to the main run loop.
+        let count = PENDING.with_borrow(VecDeque::len);
+        for _ in 0..count {
+            let action = PENDING.with_borrow_mut(|pending| pending.pop_front().unwrap());
+            if let Some(state) = state.as_mut() {
+                autoreleasepool(|_| action(state, mtm));
+            }
+        }
+        if PENDING.with_borrow(|pending| !pending.is_empty()) {
+            DEFERRED.set(true);
+            on_main(|| {
+                DEFERRED.set(false);
+                drain_actions();
+            });
         }
     });
 }
@@ -69,14 +118,7 @@ define_class!(
     unsafe impl NSMenuDelegate for MenuDelegate {
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, _: &NSMenu) {
-            // AppKit can request another layout while applying a frame change.
-            APP.with(|cell| {
-                if let Ok(mut state) = cell.try_borrow_mut() {
-                    if let Some(state) = state.as_mut() {
-                        state.update_menu(self.mtm(), SystemTime::now());
-                    }
-                }
-            });
+            with_state(|state, mtm| state.update_menu(mtm, SystemTime::now()));
         }
 
         #[unsafe(method(menuWillOpen:))]
@@ -88,6 +130,7 @@ define_class!(
                     if state.open {
                         state.sync_login();
                         state.redraw(mtm);
+                        state.sync_spinner();
                         state.trigger(Trigger::MenuOpened);
                     }
                 });
@@ -98,9 +141,9 @@ define_class!(
         fn menu_did_close(&self, _: &NSMenu) {
             with_state(|state, mtm| {
                 state.open = false;
+                state.sync_spinner();
+                state.update_menu(mtm, SystemTime::now());
                 state.content.clear_hover();
-                // Stop any spinner while the menu is closed.
-                state.content.stop_spinners(mtm);
             });
         }
     }
@@ -118,15 +161,15 @@ define_class!(
 
         #[unsafe(method(quitQuota:))]
         fn quit_quota(&self, _: &NSMenuItem) {
-            // A probe may own a live child process group. Let it finish its
-            // cleanup before terminating the process.
-            with_state(|state, _| state.quitting = true);
-            finish_quit();
+            probe::request_process_termination();
+            with_state(State::quit);
         }
     }
 );
 
 struct State {
+    status: Retained<NSStatusItem>,
+    cancellation: Arc<Cancellation>,
     menu: Retained<NSMenu>,
     button: Retained<NSStatusBarButton>,
     refresh_item: Retained<NSMenuItem>,
@@ -138,17 +181,34 @@ struct State {
     events: Receiver<Event>,
     rows: Vec<Row>,
     slots: Vec<Slot>,
+    accessibility_label: String,
     finished: Option<SystemTime>,
-    probing: Option<Vendor>,
     running: bool,
+    probing: Option<Vendor>,
+    spinner_timer: Option<Retained<NSTimer>>,
     open: bool,
     quitting: bool,
     wake_timer: Option<Retained<NSTimer>>,
 }
 
 impl State {
+    fn quit(&mut self, mtm: MainThreadMarker) {
+        if self.quitting {
+            return;
+        }
+        self.quitting = true;
+        self.cancellation.request();
+        self.open = false;
+        self.sync_spinner();
+        self.status.setVisible(false);
+        self.menu.cancelTrackingWithoutAnimation();
+        self.cancellation.cancel();
+        NSApplication::sharedApplication(mtm).terminate(None);
+    }
+
     fn trigger(&mut self, trigger: Trigger) {
         if !self.quitting
+            && !self.cancellation.requested()
             && refresh::should_refresh(
                 trigger_for_check(&trigger),
                 self.running,
@@ -175,8 +235,12 @@ impl State {
             self.button.setImage(Some(&icon::image(&slots)));
             self.slots = slots;
         }
-        let label = NSString::from_str(&model::accessibility_label(&self.rows, now));
-        self.button.setAccessibilityLabel(Some(&label));
+        let label = model::accessibility_label(&self.rows, now);
+        if label != self.accessibility_label {
+            self.button
+                .setAccessibilityLabel(Some(&NSString::from_str(&label)));
+            self.accessibility_label = label;
+        }
         self.update_menu(mtm, now);
     }
 
@@ -186,25 +250,43 @@ impl State {
             .update(mtm, &self.menu, &self.rows, now, spinner);
     }
 
+    fn sync_spinner(&mut self) {
+        if self.open && self.probing.is_some() {
+            if self.spinner_timer.is_none() {
+                self.spinner_timer = Some(common_timer(0.09, true, |_| {
+                    with_state(|state, _| {
+                        if let Some(vendor) = state.probing.filter(|_| state.open) {
+                            state.content.advance_spinner(vendor);
+                        }
+                    });
+                }));
+            }
+        } else if let Some(timer) = self.spinner_timer.take() {
+            timer.invalidate();
+        }
+    }
+
     fn drain(&mut self, mtm: MainThreadMarker) {
         while let Ok(event) = self.events.try_recv() {
             refresh::apply(&mut self.rows, &event);
             match event {
                 Event::Started(vendor) => {
                     self.probing = Some(vendor);
+                    self.sync_spinner();
                     if self.open {
-                        self.content
-                            .update_vendor(mtm, &self.rows, vendor, SystemTime::now());
+                        self.update_menu(mtm, SystemTime::now());
                     }
                     continue;
                 }
-                Event::Finished(..) => self.probing = None,
                 Event::Done(time) => {
-                    self.probing = None;
                     self.running = false;
                     self.finished = Some(time);
                     self.update_refresh_item();
                     continue;
+                }
+                Event::Finished(..) => {
+                    self.probing = None;
+                    self.sync_spinner();
                 }
                 Event::Detected(_) => {}
             }
@@ -256,34 +338,117 @@ fn trigger_for_check(trigger: &Trigger) -> Trigger {
     }
 }
 
-fn finish_quit() {
-    let should_quit = APP.with_borrow(|state| {
-        state
-            .as_ref()
-            .is_some_and(|state| state.quitting && !state.running)
-    });
-    if should_quit {
-        if let Some(mtm) = MainThreadMarker::new() {
-            NSApplication::sharedApplication(mtm).terminate(None);
+fn worker(
+    home: PathBuf,
+    requests: Receiver<Trigger>,
+    events: Sender<Event>,
+    cancellation: Arc<Cancellation>,
+) {
+    cancellation.install();
+    let mut refresher = Refresher::new(home);
+    for trigger in requests {
+        if cancellation.requested() {
+            break;
+        }
+        autoreleasepool(|_| {
+            refresher.run_once(trigger, &mut |event| {
+                if !cancellation.requested() && events.send(event).is_ok() {
+                    on_main(|| with_state(State::drain));
+                }
+            });
+        });
+    }
+}
+
+const SIGTERM: i32 = 15;
+static SIGNAL_WRITER: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" {
+    fn signal(number: i32, handler: usize) -> usize;
+    fn write(fd: i32, data: *const c_void, len: usize) -> isize;
+    fn __error() -> *mut i32;
+}
+
+extern "C" fn signal_quit(_: i32) {
+    probe::request_process_termination();
+    let fd = SIGNAL_WRITER.load(Ordering::Relaxed);
+    if fd >= 0 {
+        // The nonblocking socket wakes the listener. A full socket already
+        // has a quit notification pending. Preserve the interrupted errno.
+        unsafe {
+            let errno = __error();
+            let saved = *errno;
+            write(fd, [1u8].as_ptr().cast(), 1);
+            *errno = saved;
         }
     }
 }
 
-fn deliver_events() {
-    with_state(State::drain);
-    finish_quit();
+extern "C" fn deliver_quit_signal(_: *mut c_void, _: usize, _: *mut c_void) {
+    // CFFileDescriptor disables this callback after delivery. The unread
+    // byte stays in the socket, and further signals need no new action.
+    with_state(State::quit);
 }
 
-fn worker(home: PathBuf, requests: Receiver<Trigger>, events: Sender<Event>) {
-    let mut refresher = Refresher::new(home);
-    for trigger in requests {
-        autoreleasepool(|_| {
-            refresher.run_once(trigger, &mut |event| {
-                if events.send(event).is_ok() {
-                    on_main(deliver_events);
-                }
-            });
-        });
+struct QuitSignal {
+    previous: Option<usize>,
+    descriptor: NonNull<c_void>,
+    _reader: UnixStream,
+    writer: UnixStream,
+}
+
+impl QuitSignal {
+    fn install() -> io::Result<Self> {
+        const READ_CALLBACK: usize = 1;
+        let (reader, writer) = UnixStream::pair()?;
+        writer.set_nonblocking(true)?;
+        // CF observes the reader. The socket ends remain owned by QuitSignal.
+        let descriptor = NonNull::new(unsafe {
+            CFFileDescriptorCreate(
+                std::ptr::null(),
+                reader.as_raw_fd(),
+                0,
+                deliver_quit_signal,
+                std::ptr::null(),
+            )
+        })
+        .ok_or_else(|| io::Error::other("could not observe signal socket"))?;
+        let mut registration = Self {
+            previous: None,
+            descriptor,
+            _reader: reader,
+            writer,
+        };
+        unsafe {
+            let source =
+                CFFileDescriptorCreateRunLoopSource(std::ptr::null(), descriptor.as_ptr(), 0);
+            if source.is_null() {
+                return Err(io::Error::other("could not create signal run loop source"));
+            }
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+            CFRelease(source);
+            CFFileDescriptorEnableCallBacks(descriptor.as_ptr(), READ_CALLBACK);
+        }
+        SIGNAL_WRITER.store(registration.writer.as_raw_fd(), Ordering::Relaxed);
+        let previous = unsafe { signal(SIGTERM, signal_quit as *const () as usize) };
+        if previous == usize::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        registration.previous = Some(previous);
+        Ok(registration)
+    }
+}
+
+impl Drop for QuitSignal {
+    fn drop(&mut self) {
+        SIGNAL_WRITER.store(-1, Ordering::Relaxed);
+        unsafe {
+            if let Some(previous) = self.previous {
+                signal(SIGTERM, previous);
+            }
+            CFFileDescriptorInvalidate(self.descriptor.as_ptr());
+            CFRelease(self.descriptor.as_ptr());
+        }
     }
 }
 
@@ -395,9 +560,20 @@ pub fn run() {
 
     let (requests, request_rx) = mpsc::channel();
     let (event_tx, events) = mpsc::channel();
-    std::thread::spawn(move || worker(home, request_rx, event_tx));
+    let cancellation = Arc::new(Cancellation::default());
+    let _quit_signal = match QuitSignal::install() {
+        Ok(signal) => signal,
+        Err(error) => {
+            eprintln!("AI Quota could not handle SIGTERM: {error}");
+            return;
+        }
+    };
+    let worker_cancellation = cancellation.clone();
+    std::thread::spawn(move || worker(home, request_rx, event_tx, worker_cancellation));
     APP.with_borrow_mut(|state| {
         *state = Some(State {
+            status: status.clone(),
+            cancellation,
             menu: menu.clone(),
             button,
             refresh_item,
@@ -409,9 +585,11 @@ pub fn run() {
             events,
             rows: Vec::new(),
             slots: Vec::new(),
+            accessibility_label: String::new(),
             finished: None,
-            probing: None,
             running: false,
+            probing: None,
+            spinner_timer: None,
             open: false,
             quitting: false,
             wake_timer: None,
@@ -451,11 +629,12 @@ pub fn run() {
     timer.invalidate();
     unsafe { notifications.removeObserver((*observer).as_ref()) };
     status.setMenu(None);
-    APP.with_borrow_mut(|state| {
-        if let Some(state) = state.take() {
-            if let Some(timer) = state.wake_timer {
-                timer.invalidate();
-            }
+    if let Some(mut state) = APP.with_borrow_mut(Option::take) {
+        state.cancellation.cancel();
+        state.open = false;
+        state.sync_spinner();
+        if let Some(timer) = state.wake_timer {
+            timer.invalidate();
         }
-    });
+    }
 }

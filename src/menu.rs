@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use objc2::rc::{Retained, Weak};
+use objc2::rc::{autoreleasepool, Retained, Weak};
 use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::*;
 use objc2_foundation::{
@@ -22,7 +22,7 @@ const GAUGE_VALUE_TOP: f64 = 8.0 + 44.0 + 6.0;
 const GAUGE_VALUE_HEIGHT: f64 = 16.0;
 const GAUGE_CAPTION_TOP: f64 = GAUGE_VALUE_TOP + GAUGE_VALUE_HEIGHT + 2.0;
 const GAUGE_CAPTION_HEIGHT: f64 = 15.0;
-const GAUGE_HEIGHT: f64 = GAUGE_CAPTION_TOP + GAUGE_CAPTION_HEIGHT + 10.0 + 0.5;
+const GAUGE_HEIGHT: f64 = GAUGE_CAPTION_TOP + GAUGE_CAPTION_HEIGHT + 11.0;
 const EMPTY_BODY: &str =
     "Install and sign in to Claude, Codex, Antigravity or Pi, then choose Refresh.";
 
@@ -63,7 +63,7 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Ink {
     Primary,
     Secondary,
@@ -90,6 +90,7 @@ impl Ink {
     }
 }
 
+#[derive(PartialEq)]
 struct Style {
     font: Retained<NSFont>,
     ink: Ink,
@@ -148,6 +149,7 @@ impl Style {
     }
 }
 
+#[derive(PartialEq)]
 struct Text {
     value: String,
     frame: NSRect,
@@ -231,6 +233,83 @@ fn fill(frame: NSRect, radius: f64, color: &NSColor) {
     capsule(frame, radius).fill();
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGContextConvertRectToDeviceSpace(context: *mut c_void, rect: NSRect) -> NSRect;
+    fn CGContextConvertRectToUserSpace(context: *mut c_void, rect: NSRect) -> NSRect;
+}
+
+fn backing_rect(frame: NSRect, adjust: impl FnOnce(NSRect) -> NSRect) -> NSRect {
+    let Some(context) = NSGraphicsContext::currentContext() else {
+        return frame;
+    };
+    // The current CTM includes the backing scale and the view's origin.
+    // This also works in the offscreen bitmap renderer.
+    unsafe {
+        let cg = context.CGContext();
+        let raw = Retained::as_ptr(&cg).cast_mut().cast();
+        CGContextConvertRectToUserSpace(raw, adjust(CGContextConvertRectToDeviceSpace(raw, frame)))
+    }
+}
+
+fn align_to_pixels(frame: NSRect) -> NSRect {
+    backing_rect(frame, |device| {
+        let x = device.origin.x.round();
+        let y = device.origin.y.round();
+        rect(
+            x,
+            y,
+            (device.origin.x + device.size.width).round() - x,
+            (device.origin.y + device.size.height).round() - y,
+        )
+    })
+}
+
+fn pixel_height() -> f64 {
+    backing_rect(rect(0.0, 0.0, 1.0, 1.0), |mut device| {
+        device.size.height = 1.0;
+        device
+    })
+    .size
+    .height
+}
+
+fn cap_rim(frame: NSRect, radius: f64, edge: f64, sign: f64, color: &NSColor) {
+    let x = frame.origin.x;
+    let center = x + radius;
+    let right = x + frame.size.width;
+    let base = edge - sign * radius;
+    let tangent = radius * 0.552_284_749_8;
+    let point = NSPoint::new;
+    let path = NSBezierPath::bezierPath();
+    path.moveToPoint(point(x, base));
+    path.curveToPoint_controlPoint1_controlPoint2(
+        point(center, edge),
+        point(x, base + sign * tangent),
+        point(center - tangent, edge),
+    );
+    path.curveToPoint_controlPoint1_controlPoint2(
+        point(right, base),
+        point(center + tangent, edge),
+        point(right, base + sign * tangent),
+    );
+    // Both curves meet with the same tangent at the sides of the well.
+    let inner = edge - sign * pixel_height();
+    path.curveToPoint_controlPoint1_controlPoint2(
+        point(center, inner),
+        point(right, base + sign * tangent),
+        point(center + tangent, inner),
+    );
+    path.curveToPoint_controlPoint1_controlPoint2(
+        point(x, base),
+        point(center - tangent, inner),
+        point(x, base + sign * tangent),
+    );
+    path.closePath();
+    color.setFill();
+    path.fill();
+}
+
 fn well(frame: NSRect, radius: f64, portion: NSRect, ink: Ink, alpha: f64) {
     let outline = capsule(frame, radius);
     NSGraphicsContext::saveGraphicsState_class();
@@ -238,28 +317,28 @@ fn well(frame: NSRect, radius: f64, portion: NSRect, ink: Ink, alpha: f64) {
     NSColor::quaternaryLabelColor().setFill();
     outline.fill();
 
-    // The outer half of each outline is clipped by the well.
-    outline.setLineWidth(1.0);
-    for (y, color) in [
-        (
-            frame.origin.y + frame.size.height / 2.0,
-            NSColor::blackColor().colorWithAlphaComponent(0.18),
-        ),
-        (
-            frame.origin.y,
-            NSColor::whiteColor().colorWithAlphaComponent(0.12),
-        ),
-    ] {
-        NSGraphicsContext::saveGraphicsState_class();
-        NSBezierPath::clipRect(rect(
-            frame.origin.x,
-            y,
-            frame.size.width,
-            frame.size.height / 2.0,
-        ));
-        color.setStroke();
-        outline.stroke();
-        NSGraphicsContext::restoreGraphicsState_class();
+    let shadow = NSColor::blackColor().colorWithAlphaComponent(0.18);
+    let rim = NSColor::whiteColor().colorWithAlphaComponent(0.12);
+    if frame.size.height > frame.size.width {
+        cap_rim(
+            frame,
+            radius,
+            frame.origin.y + frame.size.height,
+            1.0,
+            &shadow,
+        );
+        cap_rim(frame, radius, frame.origin.y, -1.0, &rim);
+    } else {
+        // Clip the outer half of the stroke, leaving one pixel inside.
+        outline.setLineWidth(2.0 * pixel_height());
+        let half = frame.size.height / 2.0;
+        for (y, color) in [(frame.origin.y + half, shadow), (frame.origin.y, rim)] {
+            NSGraphicsContext::saveGraphicsState_class();
+            NSBezierPath::clipRect(rect(frame.origin.x, y, frame.size.width, half));
+            color.setStroke();
+            outline.stroke();
+            NSGraphicsContext::restoreGraphicsState_class();
+        }
     }
 
     if portion.size.width > 0.0 && portion.size.height > 0.0 {
@@ -277,6 +356,7 @@ fn well(frame: NSRect, radius: f64, portion: NSRect, ink: Ink, alpha: f64) {
     NSGraphicsContext::restoreGraphicsState_class();
 }
 
+#[derive(PartialEq)]
 enum Graphic {
     Meter { top: f64, pct: u8, alpha: f64 },
     Gauge { width: f64, slot: Slot, alpha: f64 },
@@ -286,7 +366,7 @@ impl Graphic {
     fn draw(&self, height: f64) {
         match *self {
             Self::Meter { top, pct, alpha } => {
-                let frame = from_top(rect(74.0, top + 7.0, 104.0, 6.0), height);
+                let frame = align_to_pixels(from_top(rect(74.0, top + 7.0, 104.0, 6.0), height));
                 let portion = rect(
                     frame.origin.x,
                     frame.origin.y,
@@ -340,7 +420,7 @@ impl Graphic {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Content {
     height: f64,
     text: Vec<Text>,
@@ -393,7 +473,12 @@ impl Content {
         }
         if self.divider {
             NSColor::separatorColor().setFill();
-            NSBezierPath::fillRect(rect(INSET, 0.0, INNER, 0.5));
+            let mut line = align_to_pixels(rect(INSET, 0.0, INNER, pixel_height()));
+            if line.origin.y < -1e-6 {
+                // The nearest backing row would straddle the view's edge.
+                line.origin.y += line.size.height;
+            }
+            NSBezierPath::fillRect(line);
         }
     }
 }
@@ -508,7 +593,7 @@ fn vendor_content(row: &Row, now: SystemTime, spinning: bool) -> Content {
     let mut content = Content {
         accessibility: name.into(),
         divider: true,
-        spinner_top: spinning.then_some(10.0 + (title_height - 12.0) / 2.0),
+        spinner_top: spinning.then_some(10.0 + title_height / 2.0),
         ..Content::default()
     };
     content.prose(
@@ -612,7 +697,7 @@ fn vendor_content(row: &Row, now: SystemTime, spinning: bool) -> Content {
             content.accessibility.push_str(&format!(", {error}"));
         }
     }
-    content.height = top + 10.5;
+    content.height = (top + 11.0).ceil();
     content
 }
 
@@ -635,7 +720,7 @@ fn empty_content() -> Content {
         Style::prose(12.5, unsafe { NSFontWeightRegular }, Ink::Secondary),
     );
     body.wrap(17.0);
-    content.height = 38.0 + body.frame.size.height + 14.5;
+    content.height = (38.0 + body.frame.size.height + 15.0).ceil();
     content
 }
 
@@ -649,24 +734,46 @@ impl Hover {
     fn set(&self, vendor: Option<Vendor>) {
         let previous = self.active.replace(vendor);
         if previous != vendor {
+            let mut redraw = Vec::new();
             self.views.borrow_mut().retain(|(key, view)| {
                 let Some(view) = view.load() else {
                     return false;
                 };
                 if Some(*key) == previous || Some(*key) == vendor {
-                    view.setNeedsDisplay(true);
+                    redraw.push(view);
                 }
                 true
             });
+            for view in redraw {
+                view.setNeedsDisplay(true);
+            }
         }
     }
 }
 
+fn draw_spinner(y: f64, phase: u8) {
+    let path = NSBezierPath::bezierPath();
+    path.setLineWidth(1.0);
+    path.setLineCapStyle(NSLineCapStyle::Round);
+    let ink = NSColor::secondaryLabelColor();
+    for index in 0..8 {
+        let angle = f64::from(index) * std::f64::consts::TAU / 8.0;
+        let (dx, dy) = angle.sin_cos();
+        let opacity = 1.0 - f64::from((index + 8 - phase) % 8) * 0.11;
+        ink.colorWithAlphaComponent(ink.alphaComponent() * opacity)
+            .setStroke();
+        path.moveToPoint(NSPoint::new(314.0 + 3.0 * dx, y + 3.0 * dy));
+        path.lineToPoint(NSPoint::new(314.0 + 5.5 * dx, y + 5.5 * dy));
+        path.stroke();
+        path.removeAllPoints();
+    }
+}
+
 struct ViewState {
-    content: RefCell<Content>,
+    content: RefCell<Rc<Content>>,
     tips: RefCell<Vec<Retained<NSString>>>,
     hover: Option<(Rc<Hover>, Vendor)>,
-    spinner: RefCell<Option<Retained<NSProgressIndicator>>>,
+    spinner_phase: Cell<u8>,
 }
 
 define_class!(
@@ -681,12 +788,18 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _: NSRect) {
+            autoreleasepool(|_| {
             if let Some((hover, vendor)) = &self.ivars().hover {
                 if hover.active.get() == Some(*vendor) {
                     fill(self.bounds(), 8.0, &NSColor::quaternaryLabelColor().colorWithAlphaComponent(0.3));
                 }
             }
-            self.ivars().content.borrow().draw();
+            let content = Rc::clone(&self.ivars().content.borrow());
+            content.draw();
+            if let Some(top) = content.spinner_top {
+                draw_spinner(content.height - top, self.ivars().spinner_phase.get());
+            }
+            });
         }
 
         #[unsafe(method(mouseEntered:))]
@@ -722,7 +835,7 @@ impl QuotaView {
             content: RefCell::default(),
             tips: RefCell::default(),
             hover,
-            spinner: RefCell::default(),
+            spinner_phase: Cell::new(0),
         };
         let view: Retained<Self> =
             unsafe { msg_send![super(Self::alloc(mtm).set_ivars(state)), initWithFrame: frame] };
@@ -746,17 +859,25 @@ impl QuotaView {
         view
     }
 
-    fn update(&self, mtm: MainThreadMarker, content: Content, width: f64) {
+    fn update(&self, content: Content, width: f64) {
+        if **self.ivars().content.borrow() == content {
+            return;
+        }
+        let content = Rc::new(content);
+        self.ivars().content.replace(content.clone());
         let size = NSSize::new(width, content.height);
         if self.frame().size != size {
             self.setFrameSize(size);
         }
         self.removeAllToolTips();
-        let mut tips = self.ivars().tips.borrow_mut();
-        tips.clear();
-        for (frame, tip) in &content.tips {
-            let index = tips.len();
-            tips.push(NSString::from_str(tip));
+        self.ivars().tips.replace(
+            content
+                .tips
+                .iter()
+                .map(|(_, tip)| NSString::from_str(tip))
+                .collect(),
+        );
+        for (index, (frame, _)) in content.tips.iter().enumerate() {
             unsafe {
                 self.addToolTipRect_owner_userData(
                     from_top(*frame, size.height),
@@ -771,34 +892,7 @@ impl QuotaView {
             let label = NSString::from_str(&content.accessibility);
             self.setAccessibilityLabel(Some(&label));
         }
-        self.update_spinner(mtm, content.spinner_top, size.height);
-        self.ivars().content.replace(content);
         self.setNeedsDisplay(true);
-    }
-
-    fn update_spinner(&self, mtm: MainThreadMarker, top: Option<f64>, height: f64) {
-        let mut spinner = self.ivars().spinner.borrow_mut();
-        if let Some(top) = top {
-            let frame = from_top(rect(308.0, top, 12.0, 12.0), height);
-            if let Some(indicator) = spinner.as_ref() {
-                indicator.setFrame(frame);
-            } else {
-                let indicator =
-                    NSProgressIndicator::initWithFrame(NSProgressIndicator::alloc(mtm), frame);
-                indicator.setStyle(NSProgressIndicatorStyle::Spinning);
-                indicator.setControlSize(NSControlSize::Small);
-                indicator.setDisplayedWhenStopped(false);
-                self.addSubview(&indicator);
-                unsafe {
-                    indicator.setUsesThreadedAnimation(false);
-                    indicator.startAnimation(None);
-                }
-                *spinner = Some(indicator);
-            }
-        } else if let Some(indicator) = spinner.take() {
-            unsafe { indicator.stopAnimation(None) };
-            indicator.removeFromSuperview();
-        }
     }
 }
 
@@ -830,31 +924,19 @@ impl MenuContent {
         }
     }
 
-    pub(crate) fn stop_spinners(&self, mtm: MainThreadMarker) {
-        for item in &self.items {
-            item.view.update_spinner(mtm, None, 0.0);
-        }
-    }
-
     pub(crate) fn clear_hover(&self) {
         self.hover.set(None);
     }
 
-    pub(crate) fn update_vendor(
-        &self,
-        mtm: MainThreadMarker,
-        rows: &[Row],
-        vendor: Vendor,
-        now: SystemTime,
-    ) {
+    pub(crate) fn advance_spinner(&self, vendor: Vendor) {
         if let Some(item) = self
             .items
             .iter()
             .find(|item| item.section == Section::Vendor(vendor))
         {
-            if let Some(row) = rows.iter().find(|row| row.vendor == vendor) {
-                item.view.update(mtm, vendor_content(row, now, true), WIDTH);
-            }
+            let phase = &item.view.ivars().spinner_phase;
+            phase.set((phase.get() + 1) % 8);
+            item.view.setNeedsDisplay(true);
         }
     }
 
@@ -888,6 +970,9 @@ impl MenuContent {
         });
         for (index, section) in sections.into_iter().enumerate() {
             let new = self.items.get(index).map(|item| item.section) != Some(section);
+            if !new && matches!(section, Section::Gauge | Section::Empty) {
+                continue;
+            }
             let content = match section {
                 Section::Gauge => Content {
                     height: GAUGE_HEIGHT,
@@ -908,7 +993,7 @@ impl MenuContent {
                 };
                 let view = QuotaView::new(mtm, rect(0.0, 0.0, WIDTH, content.height), hover);
                 let item = NSMenuItem::new(mtm);
-                view.update(mtm, content, WIDTH);
+                view.update(content, WIDTH);
                 item.setView(Some(&view));
                 menu.insertItem_atIndex(&item, index as isize);
                 self.items.insert(
@@ -922,7 +1007,7 @@ impl MenuContent {
             } else {
                 let item = &self.items[index];
                 // A custom item tracks its view's frame changes during menu tracking.
-                item.view.update(mtm, content, WIDTH);
+                item.view.update(content, WIDTH);
             }
         }
         self.update_columns(mtm, &gauges, now);
@@ -963,8 +1048,10 @@ impl MenuContent {
                 self.columns.push((row.vendor, view));
                 &self.columns.last().unwrap().1
             };
-            view.setFrame(frame);
-            view.update(mtm, gauge(row, now, *slot, width), width);
+            if view.frame() != frame {
+                view.setFrame(frame);
+            }
+            view.update(gauge(row, now, *slot, width), width);
         }
         if !same_columns {
             self.columns
@@ -1033,7 +1120,7 @@ pub fn preview_image(mtm: MainThreadMarker, rows: &[Row], now: SystemTime) -> Re
         .into_iter()
         .map(|(x, bottom, width, content)| {
             let view = QuotaView::new(mtm, rect(0.0, 0.0, width, content.height), None);
-            view.update(mtm, content, width);
+            view.update(content, width);
             (x, height - bottom, view)
         })
         .collect();
@@ -1067,6 +1154,50 @@ mod tests {
             gauge_columns(4),
             [(12.0, 78.0), (90.0, 78.0), (168.0, 78.0), (246.0, 78.0)]
         );
+    }
+
+    #[test]
+    fn menu_divider_is_one_backing_pixel_even_with_a_fractional_origin() {
+        for scale in [1, 2] {
+            autoreleasepool(|_| {
+                let bitmap = unsafe {
+                    NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                        NSBitmapImageRep::alloc(),
+                        std::ptr::null_mut(),
+                        336 * scale,
+                        12 * scale,
+                        8, 4, true, false, NSCalibratedRGBColorSpace, 0, 0,
+                    )
+                }.unwrap();
+                let context =
+                    NSGraphicsContext::graphicsContextWithBitmapImageRep(&bitmap).unwrap();
+                NSGraphicsContext::saveGraphicsState_class();
+                NSGraphicsContext::setCurrentContext(Some(&context));
+                NSRectFillUsingOperation(
+                    rect(0.0, 0.0, (336 * scale) as f64, (12 * scale) as f64),
+                    NSCompositingOperation::Clear,
+                );
+                let transform = NSAffineTransform::transform();
+                transform.scaleBy(scale as f64);
+                transform.translateXBy_yBy(0.0, 2.25);
+                transform.concat();
+                Content {
+                    height: 8.0,
+                    divider: true,
+                    ..Content::default()
+                }
+                .draw();
+                NSGraphicsContext::restoreGraphicsState_class();
+
+                let visible_rows = |x| {
+                    (0..12 * scale)
+                        .filter(|y| bitmap.colorAtX_y(x, *y).unwrap().alphaComponent() > 0.0)
+                        .count()
+                };
+                assert_eq!(visible_rows(30 * scale), 1, "{scale}x divider");
+                assert_eq!(visible_rows(8 * scale), 0, "{scale}x inset");
+            });
+        }
     }
 
     #[test]
