@@ -4,7 +4,10 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use objc2::rc::{autoreleasepool, Retained, Weak};
-use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::runtime::Sel;
+use objc2::{
+    define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly,
+};
 use objc2_app_kit::*;
 use objc2_foundation::{
     NSAffineTransform, NSArray, NSAttributedString, NSDictionary, NSMutableAttributedString,
@@ -636,8 +639,14 @@ impl Graphic {
                     }
                     Slot::Ring => {
                         let stroke = 2.5;
+                        let diameter = 16.0 - stroke;
                         let ring = NSBezierPath::bezierPathWithOvalInRect(from_top(
-                            rect(center - 6.25, 23.75, 12.5, 12.5),
+                            rect(
+                                center - diameter / 2.0,
+                                30.0 - diameter / 2.0,
+                                diameter,
+                                diameter,
+                            ),
                             height,
                         ));
                         NSColor::systemRedColor()
@@ -659,6 +668,7 @@ struct Content {
     graphics: Vec<Graphic>,
     tips: Vec<(NSRect, String)>,
     accessibility: String,
+    keeps_detail_visible: bool,
     divider: bool,
     chevron: Option<bool>,
     spinner_top: Option<f64>,
@@ -720,6 +730,7 @@ impl Content {
 fn gauge(row: &Row, now: SystemTime, slot: Slot, width: f64) -> Content {
     let mut content = Content {
         height: GAUGE_HEIGHT,
+        keeps_detail_visible: row.error.is_some(),
         ..Content::default()
     };
     let value = match row.last_good.as_ref().map(|reading| &reading.quota) {
@@ -1034,6 +1045,12 @@ struct Interaction {
 }
 
 impl Interaction {
+    fn set_disclosure(&self, disclosure: Disclosure) {
+        if self.disclosure.replace(disclosure) != disclosure {
+            self.redraw(|part| matches!(part, Part::Column(_)));
+        }
+    }
+
     fn preview(&self) -> Preview {
         let active = self.active.get();
         Preview {
@@ -1141,6 +1158,20 @@ struct ViewState {
     attached: Cell<bool>,
 }
 
+fn gauge_help(disclosure: Disclosure, vendor: Vendor, keeps_detail_visible: bool) -> &'static str {
+    match disclosure {
+        Disclosure::All => "Press to show only this vendor’s details.",
+        Disclosure::Single(selected) if selected == vendor => {
+            if keeps_detail_visible {
+                "Press to stop showing only this vendor."
+            } else {
+                "Press to hide this vendor’s details."
+            }
+        }
+        _ => "Press to show this vendor’s details.",
+    }
+}
+
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
@@ -1206,15 +1237,28 @@ define_class!(
             self.selected()
         }
 
+        #[unsafe(method(isAccessibilitySelectorAllowed:))]
+        fn accessibility_selector_allowed(&self, selector: Sel) -> bool {
+            if selector == sel!(accessibilityPerformPress) {
+                self.is_button()
+            } else if selector == sel!(isAccessibilitySelected) {
+                matches!(self.ivars().part, Part::Column(_))
+            } else {
+                unsafe { msg_send![super(self), isAccessibilitySelectorAllowed: selector] }
+            }
+        }
+
         #[unsafe(method_id(accessibilityHelp))]
         fn accessibility_help(&self) -> Option<Retained<NSString>> {
-            matches!(self.ivars().part, Part::Column(_)).then(|| {
-                NSString::from_str(if self.selected() {
-                    "Press to hide this vendor’s details."
-                } else {
-                    "Press to show this vendor’s details."
-                })
-            })
+            let state = self.ivars();
+            if let Part::Column(vendor) = state.part {
+                let content = state.foreground.ivars().content.borrow();
+                Some(NSString::from_str(gauge_help(
+                    state.interaction.disclosure.get(), vendor, content.keeps_detail_visible,
+                )))
+            } else {
+                None
+            }
         }
 
         #[unsafe(method_id(view:stringForToolTip:point:userData:))]
@@ -1412,6 +1456,29 @@ fn sections(rows: &[Row], disclosure: Disclosure, has_gauges: bool) -> Vec<Secti
     sections
 }
 
+fn reconcile_disclosure(disclosure: Disclosure, gauges: &[(&Row, Slot)]) -> Disclosure {
+    match disclosure {
+        Disclosure::Single(vendor) if !gauges.iter().any(|(row, _)| row.vendor == vendor) => {
+            Disclosure::Collapsed
+        }
+        _ => disclosure,
+    }
+}
+
+fn disclosure_after_press(
+    current: Disclosure,
+    part: Part,
+    mut columns: impl Iterator<Item = Vendor>,
+) -> Disclosure {
+    match part {
+        Part::Column(vendor) if columns.any(|visible| visible == vendor) => {
+            current.toggle_vendor(vendor)
+        }
+        Part::Toggle => current.toggle_all(),
+        _ => current,
+    }
+}
+
 fn preview_content(
     rows: &[Row],
     now: SystemTime,
@@ -1469,14 +1536,12 @@ impl MenuContent {
 
     pub(crate) fn disclose(&self, part: Part) {
         let current = self.interaction.disclosure.get();
-        let next = match part {
-            Part::Column(vendor) => current.toggle_vendor(vendor),
-            Part::Toggle => current.toggle_all(),
-            _ => return,
-        };
-        self.interaction.disclosure.set(next);
-        self.interaction
-            .redraw(|part| matches!(part, Part::Column(_)));
+        let next = disclosure_after_press(
+            current,
+            part,
+            self.columns.iter().map(|(vendor, _)| *vendor),
+        );
+        self.interaction.set_disclosure(next);
     }
 
     fn detail(&self, vendor: Vendor) -> Option<&QuotaView> {
@@ -1508,7 +1573,8 @@ impl MenuContent {
         busy: Option<Vendor>,
     ) {
         let gauges = visible_gauges(rows, now);
-        let disclosure = self.interaction.disclosure.get();
+        let disclosure = reconcile_disclosure(self.interaction.disclosure.get(), &gauges);
+        self.interaction.set_disclosure(disclosure);
         let wanted = sections(rows, disclosure, !gauges.is_empty());
         let has_vendor = |section| matches!(section, Section::Vendor(vendor) if rows.iter().any(|row| row.vendor == vendor));
         let mut index = 0;
@@ -1688,6 +1754,71 @@ mod tests {
             }],
             reset_credit: None,
         }
+    }
+
+    #[test]
+    fn menu_disclosure_clears_a_selection_when_its_gauge_disappears() {
+        use Disclosure::*;
+        use Vendor::*;
+
+        let installed = [row(Claude, plans()), row(Codex, plans())];
+        let gauges = visible_gauges(&installed, UNIX_EPOCH);
+        assert_eq!(
+            reconcile_disclosure(Single(Claude), &gauges),
+            Single(Claude)
+        );
+
+        let no_plan = [row(Claude, Quota::NoPlanLimits), row(Codex, plans())];
+        for rows in [&installed[1..], &no_plan[..], &[][..]] {
+            let gauges = visible_gauges(rows, UNIX_EPOCH);
+            let collapsed = reconcile_disclosure(Single(Claude), &gauges);
+            assert_eq!(collapsed, Collapsed);
+            assert_eq!(reconcile_disclosure(All, &gauges), All);
+            assert_eq!(
+                disclosure_after_press(
+                    collapsed,
+                    Part::Column(Claude),
+                    gauges.iter().map(|(row, _)| row.vendor)
+                ),
+                Collapsed,
+            );
+            assert_eq!(
+                reconcile_disclosure(collapsed, &visible_gauges(&installed, UNIX_EPOCH)),
+                Collapsed,
+            );
+        }
+
+        assert_eq!(
+            disclosure_after_press(Collapsed, Part::Column(Claude), [Claude, Codex].into_iter()),
+            Single(Claude)
+        );
+    }
+
+    #[test]
+    fn menu_gauge_help_describes_what_pressing_the_gauge_will_do() {
+        use Disclosure::*;
+        use Vendor::*;
+
+        for keeps_detail_visible in [false, true] {
+            assert_eq!(
+                gauge_help(All, Claude, keeps_detail_visible),
+                "Press to show only this vendor’s details.",
+            );
+            for disclosure in [Collapsed, Single(Codex)] {
+                assert_eq!(
+                    gauge_help(disclosure, Claude, keeps_detail_visible),
+                    "Press to show this vendor’s details.",
+                );
+            }
+        }
+        assert_eq!(
+            gauge_help(Single(Claude), Claude, false),
+            "Press to hide this vendor’s details."
+        );
+        assert_eq!(
+            gauge_help(Single(Claude), Claude, true),
+            "Press to stop showing only this vendor."
+        );
     }
 
     #[test]
