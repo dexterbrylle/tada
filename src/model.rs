@@ -278,7 +278,7 @@ fn row_phrase(row: &Row) -> Option<String> {
 
 pub fn accessibility_label(rows: &[Row], now: SystemTime) -> String {
     if rows.is_empty() {
-        return "AI Quota: No supported tools found".to_string();
+        return "Tada: No supported tools found".to_string();
     }
     let mut parts = Vec::with_capacity(rows.len());
     for row in rows {
@@ -604,7 +604,7 @@ mod tests {
         assert_eq!(label.len(), "Claude 97% left, last read 00:00".len());
         assert_eq!(
             accessibility_label(&[], now),
-            "AI Quota: No supported tools found"
+            "Tada: No supported tools found"
         );
     }
 

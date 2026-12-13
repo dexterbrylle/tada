@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Sight Glass</title>
+  <desc>Three bottom-filled quota tubes and a separate balance dot on a graphite tile.</desc>
+  <defs>
+    <linearGradient id="case" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#424741"/>
+      <stop offset="1" stop-color="#303832"/>
+    </linearGradient>
+  </defs>
+  <path d="M320 64H704C881 64 960 143 960 320V704C960 881 881 960 704 960H320C143 960 64 881 64 704V320C64 143 143 64 320 64Z"
+        fill="url(#case)"/>
+  <path d="M320 74H704C874 74 950 150 950 320V704C950 874 874 950 704 950H320C150 950 74 874 74 704V320C74 150 150 74 320 74Z"
+        fill="none" stroke="#D7E5D8" stroke-opacity=".31" stroke-width="5"/>
+  <g fill="#7E887F">
+    <rect x="192" y="288" width="128" height="448" rx="64"/>
+    <rect x="384" y="288" width="128" height="448" rx="64"/>
+    <rect x="576" y="288" width="128" height="448" rx="64"/>
+  </g>
+  <g fill="#F4F1E5">
+    <rect x="192" y="432" width="128" height="304" rx="64"/>
+    <rect x="384" y="352" width="128" height="384" rx="64"/>
+    <rect x="576" y="544" width="128" height="192" rx="64"/>
+    <circle cx="808" cy="512" r="64"/>
+  </g>
+</svg>

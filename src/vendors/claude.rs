@@ -15,7 +15,7 @@ use crate::timefmt::parse_claude_when;
 // The API-key output shape for Quota::NoPlanLimits is unverified: it is only
 // known that the reply mentions an API key and contains no quota line.
 pub const NOT_FREE: &str =
-    "Claude reads are paused: the last one was not free. Restart AI Quota to try again.";
+    "Claude reads are paused: the last one was not free. Restart Tada to try again.";
 
 // The CLI saves this next to account details, so only the timestamp is taken.
 const STATE_FILE: &str = ".claude.json";

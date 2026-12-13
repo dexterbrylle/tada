@@ -103,7 +103,7 @@ impl Refresher {
 
         let env = ProbeEnv {
             home: self.home.clone(),
-            work_dir: self.home.join("Library/Application Support/AI Quota/work"),
+            work_dir: self.home.join("Library/Application Support/Tada/work"),
         };
         for item in self.detected.clone().unwrap_or_default() {
             emit(Event::Started(item.vendor));

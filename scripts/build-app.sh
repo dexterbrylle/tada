@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds "AI Quota.app" in dist/, ad-hoc signs it, and optionally installs it.
+# Builds "Tada.app" in dist/, ad-hoc signs it, and optionally installs it.
 set -eu
 
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -41,10 +41,12 @@ export MACOSX_DEPLOYMENT_TARGET=14.0
 
 "$cargo_bin" build --release --offline
 
-app="dist/AI Quota.app"
+app="dist/Tada.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "target/release/ai-quota" "$app/Contents/MacOS/ai-quota"
+cp "target/release/tada" "$app/Contents/MacOS/tada"
+# The icon is committed; this build only copies it.
+cp "assets/Tada.icns" "$app/Contents/Resources/Tada.icns"
 
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -52,13 +54,15 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <plist version="1.0">
 <dict>
 	<key>CFBundleExecutable</key>
-	<string>ai-quota</string>
+	<string>tada</string>
+	<key>CFBundleIconFile</key>
+	<string>Tada</string>
 	<key>CFBundleIdentifier</key>
-	<string>dev.local.aiquota</string>
+	<string>dev.local.tada</string>
 	<key>CFBundleName</key>
-	<string>AI Quota</string>
+	<string>Tada</string>
 	<key>CFBundleDisplayName</key>
-	<string>AI Quota</string>
+	<string>Tada</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -87,21 +91,35 @@ dest="/Volumes/Codex/Applications"
 mkdir -p "$dest"
 
 # Quit a running copy first, or the copy would land in a live bundle.
-if pgrep -x ai-quota >/dev/null 2>&1; then
-    printf 'Quitting the running copy\n'
-    osascript -e 'tell application id "dev.local.aiquota" to quit' >/dev/null 2>&1 || true
-    tries=0
-    while pgrep -x ai-quota >/dev/null 2>&1 && [ "$tries" -lt 30 ]; do
-        sleep 0.1
-        tries=$((tries + 1))
-    done
-    if pgrep -x ai-quota >/dev/null 2>&1; then
-        pkill -x ai-quota >/dev/null 2>&1 || true
-        sleep 0.2
+quit_app() {
+    if pgrep -x "$1" >/dev/null 2>&1; then
+        printf 'Quitting the running %s\n' "$1"
+        osascript -e "tell application id \"$2\" to quit" >/dev/null 2>&1 || true
+        tries=0
+        while pgrep -x "$1" >/dev/null 2>&1 && [ "$tries" -lt 30 ]; do
+            sleep 0.1
+            tries=$((tries + 1))
+        done
+        if pgrep -x "$1" >/dev/null 2>&1; then
+            pkill -x "$1" >/dev/null 2>&1 || true
+            sleep 0.2
+        fi
+    fi
+}
+
+quit_app tada dev.local.tada
+quit_app ai-quota dev.local.aiquota
+
+# Remove the old bundle only when it is the old app, never a different one.
+old_app="$dest/AI Quota.app"
+if [ -f "$old_app/Contents/Info.plist" ]; then
+    old_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$old_app/Contents/Info.plist" 2>/dev/null || true)
+    if [ "$old_id" = "dev.local.aiquota" ]; then
+        rm -rf "$old_app"
     fi
 fi
 
-rm -rf "$dest/AI Quota.app"
-cp -R "$app" "$dest/AI Quota.app"
-codesign --verify --strict "$dest/AI Quota.app"
-printf 'Installed %s\n' "$dest/AI Quota.app"
+rm -rf "$dest/Tada.app"
+cp -R "$app" "$dest/Tada.app"
+codesign --verify --strict "$dest/Tada.app"
+printf 'Installed %s\n' "$dest/Tada.app"

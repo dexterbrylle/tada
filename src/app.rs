@@ -357,7 +357,7 @@ impl State {
             NSControlStateValueOff
         });
         let awaiting_approval = (status == SMAppServiceStatus::RequiresApproval).then(|| {
-            NSString::from_str("Approve AI Quota in System Settings → General → Login Items.")
+            NSString::from_str("Approve Tada in System Settings → General → Login Items.")
         });
         self.login_item
             .setToolTip(self.login_error.as_deref().or(awaiting_approval.as_deref()));
@@ -567,7 +567,7 @@ pub fn home() -> Option<PathBuf> {
 }
 
 fn instance_lock(home: &Path) -> io::Result<Option<File>> {
-    let directory = home.join("Library/Application Support/AI Quota");
+    let directory = home.join("Library/Application Support/Tada");
     fs::create_dir_all(&directory)?;
     let file = OpenOptions::new()
         .write(true)
@@ -583,21 +583,21 @@ fn instance_lock(home: &Path) -> io::Result<Option<File>> {
 
 pub fn run() {
     let Some(home) = home() else {
-        eprintln!("AI Quota requires HOME");
+        eprintln!("Tada requires HOME");
         return;
     };
     let _instance = match instance_lock(&home) {
         Ok(Some(lock)) => lock,
         Ok(None) => return,
         Err(error) => {
-            eprintln!("AI Quota could not acquire its instance lock: {error}");
+            eprintln!("Tada could not acquire its instance lock: {error}");
             return;
         }
     };
 
     let mtm = MainThreadMarker::new().expect("AppKit requires the main thread");
     let app = NSApplication::sharedApplication(mtm);
-    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("AI Quota"));
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Tada"));
     let status = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     let button = status.button(mtm).expect("status item requires a button");
     let delegate: Retained<MenuDelegate> =
@@ -619,7 +619,7 @@ pub fn run() {
     let _quit_signal = match QuitSignal::install() {
         Ok(signal) => signal,
         Err(error) => {
-            eprintln!("AI Quota could not handle SIGTERM: {error}");
+            eprintln!("Tada could not handle SIGTERM: {error}");
             return;
         }
     };

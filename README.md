@@ -1,4 +1,4 @@
-# AI Quota
+# Tada
 
 A macOS menu bar app, written in Rust, that shows how much quota is left for each AI coding
 tool installed on this Mac: one small bar per tool, in the order Claude, Codex, Antigravity,
@@ -14,7 +14,8 @@ the DeepSeek key from `~/.pi/agent/auth.json`, which goes only to `api.deepseek.
 sh scripts/build-app.sh
 ```
 
-That builds the release binary and leaves `dist/AI Quota.app`, ad-hoc signed. The script finds
+That builds the release binary and leaves `dist/Tada.app`, ad-hoc signed, with `assets/Tada.icns`
+as its icon. The script finds
 `cargo` on `PATH` or in `/Volumes/Codex/rust/cargo/bin`, and sets `MACOSX_DEPLOYMENT_TARGET`
 to 14.0. Apple silicon, macOS 14 or later.
 
@@ -29,7 +30,7 @@ That quits a running copy and copies the bundle to `/Volumes/Codex/Applications`
 ## `--print`
 
 ```sh
-./target/release/ai-quota --print
+./target/release/tada --print
 ```
 
 One refresh, printed as plain text: every vendor, window, percentage or balance, the reset
@@ -59,5 +60,6 @@ It also reads only the saved fetch time (`cachedUsageUtilization.fetchedAtMs`) f
 | `src/icon.rs`, `src/menu.rs`, `src/app.rs` | the status item, the icon and the menu |
 | `src/print.rs` | `--print` |
 | `scripts/build-app.sh` | build, sign and install the bundle |
+| `scripts/make-icon.sh` | rebuild `assets/Tada.icns` from `assets/tada-icon.svg` |
 
 Unit tests live beside the code: `cargo test --offline --lib`.

@@ -8,7 +8,7 @@ name = "ai_quota"
 path = "src/lib.rs"
 
 [[bin]]
-name = "ai-quota"
+name = "tada"
 path = "src/main.rs"
 
 [dependencies]

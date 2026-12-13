@@ -104,7 +104,7 @@ fn shell_spec(home: &Path, name: &str) -> ProbeSpec {
             )),
         ],
         env: vec![(OsString::from("HOME"), home.as_os_str().to_os_string())],
-        work_dir: home.join("Library/Application Support/AI Quota/work"),
+        work_dir: home.join("Library/Application Support/Tada/work"),
         input: ProbeInput::Null,
         timeout: TIMEOUT,
     }
@@ -249,7 +249,7 @@ mod tests {
         let spec = shell_spec(home, "claude");
         assert_eq!(
             spec.work_dir,
-            home.join("Library/Application Support/AI Quota/work")
+            home.join("Library/Application Support/Tada/work")
         );
         let command = spec.args[1].to_string_lossy().into_owned();
         assert!(command.contains("command -v claude"), "{command}");
