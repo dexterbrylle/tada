@@ -479,7 +479,12 @@ mod tests {
         let spec = make_spec("/bin/sh", &["-c", "pwd"], ProbeInput::Null, &dir);
         let out = run(&spec).unwrap();
         let text = String::from_utf8_lossy(&out);
-        assert_eq!(text.trim(), dir.join("work").display().to_string());
+        // /var is a symlink to /private/var on macOS, and the child prints the
+        // physical path, so compare canonical paths rather than the spelling.
+        assert_eq!(
+            std::fs::canonicalize(text.trim()).unwrap(),
+            std::fs::canonicalize(dir.join("work")).unwrap()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -8,8 +8,6 @@ It runs the tools' own command line programs and reads their output. It never re
 or sends their tokens, and it never calls their servers itself. The one secret it handles is
 the DeepSeek key from `~/.pi/agent/auth.json`, which goes only to `api.deepseek.com`.
 
-`spec.md` describes the behaviour and `DESIGN.md` the visuals.
-
 ## Build
 
 ```sh

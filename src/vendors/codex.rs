@@ -65,29 +65,36 @@ pub fn parse(bytes: &[u8]) -> Result<Quota, ProbeError> {
         let Some(duration) = window.get("windowDurationMins").and_then(Value::as_i64) else {
             continue;
         };
-        let Some(used) = window.get("usedPercent").and_then(Value::as_f64) else {
-            continue;
+        // Windows are identified by their length, never by primary or secondary.
+        let label = match duration {
+            300 => Label::FiveHour,
+            10080 => Label::Week,
+            _ => continue,
         };
-        let Some(left_pct) = crate::model::left_from_used(used) else {
-            continue;
-        };
+        // A recognised window that cannot be read is a failed read, not a
+        // window to leave out: leaving it out would show a better value.
+        let used = window
+            .get("usedPercent")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| failed("a Codex window has no used percent"))?;
+        let left_pct = crate::model::left_from_used(used)
+            .ok_or_else(|| failed("a Codex window has an unreadable used percent"))?;
         let resets = match window.get("resetsAt").and_then(Value::as_i64) {
             Some(at) => Reset::At(at),
             None => Reset::Unknown,
         };
-        // Windows are identified by their length, never by primary or secondary.
-        match duration {
-            300 if five_hour.is_none() => {
+        match label {
+            Label::FiveHour if five_hour.is_none() => {
                 five_hour = Some(Window {
-                    label: Label::FiveHour,
+                    label,
                     left_pct,
                     resets,
                     in_icon: true,
                 });
             }
-            10080 if week.is_none() => {
+            Label::Week if week.is_none() => {
                 week = Some(Window {
-                    label: Label::Week,
+                    label,
                     left_pct,
                     resets,
                     in_icon: true,
@@ -220,6 +227,21 @@ mod tests {
         assert_eq!(windows[0].left_pct, 93);
         assert_eq!(windows[1].label, Label::Week);
         assert_eq!(windows[1].left_pct, 95);
+    }
+
+    #[test]
+    fn a_recognised_window_without_a_percent_is_a_failed_read() {
+        for body in [
+            r#"{"id":2,"result":{"rateLimits":{"primary":{"windowDurationMins":300}}}}"#,
+            r#"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":"5","windowDurationMins":300}}}}"#,
+            r#"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":null,"windowDurationMins":10080}}}}"#,
+        ] {
+            let error = parse(body.as_bytes()).unwrap_err();
+            assert!(
+                matches!(error, ProbeError::Failed(_)),
+                "{body} gave {error:?}"
+            );
+        }
     }
 
     #[test]

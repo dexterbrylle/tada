@@ -48,24 +48,39 @@ fn parse_pct(text: &str) -> Option<f64> {
     }
 }
 
-/// Reads " 16% used · … · resets Dec 14 at 12am (Asia/Manila)".
+/// Reads " 16% used · 3h 19m of 5h · resets Dec 14 at 12am (Asia/Manila)".
+/// Only "N% used" is a number; the rest of the line must be empty or start a
+/// `·`-separated segment.
 fn parse_tail(rest: &str, now: i64) -> Option<(f64, Reset)> {
-    let percent_end = rest.find('%')?;
-    let used = parse_pct(rest[..percent_end].trim())?;
-    let after = &rest[percent_end + 1..];
-    let resets = match after.find("resets ") {
-        Some(index) => {
-            let when = after[index + "resets ".len()..].trim();
-            if when.is_empty() {
+    let rest = rest.trim_start();
+    let (percent, after) = rest.split_once('%')?;
+    let used = parse_pct(percent)?;
+    let after = after.strip_prefix(' ')?.strip_prefix("used")?;
+    if after.chars().next().is_some_and(|ch| ch.is_alphanumeric()) {
+        return None;
+    }
+    let after = after.trim();
+    let resets = if after.is_empty() {
+        Reset::Unknown
+    } else {
+        let segments = after.strip_prefix('·')?;
+        let mut reset = Reset::Unknown;
+        for segment in segments.split('·') {
+            let Some(when) = segment.trim().strip_prefix("resets ") else {
+                continue;
+            };
+            let when = when.trim();
+            reset = if when.is_empty() {
                 Reset::Unknown
             } else {
                 match parse_claude_when(when, now) {
                     Some(at) => Reset::At(at),
                     None => Reset::Text(when.to_string()),
                 }
-            }
+            };
+            break;
         }
-        None => Reset::Unknown,
+        reset
     };
     Some((used, resets))
 }
@@ -77,13 +92,15 @@ pub fn parse(bytes: &[u8], now: i64) -> Result<Quota, ProbeError> {
         .as_object()
         .ok_or_else(|| failed("Claude output is not a JSON object"))?;
 
-    // Check that the read stayed free before trusting anything it says.
-    let turns = number(object.get("num_turns")).ok_or_else(|| failed("no num_turns in reply"))?;
-    let cost =
-        number(object.get("total_cost_usd")).ok_or_else(|| failed("no total_cost_usd in reply"))?;
-    if turns > 0.0 || cost > 0.0 {
+    // Check that the read stayed free before trusting anything it says, even
+    // when the rest of the reply is missing or broken.
+    let turns = number(object.get("num_turns"));
+    let cost = number(object.get("total_cost_usd"));
+    if turns.is_some_and(|turns| turns > 0.0) || cost.is_some_and(|cost| cost > 0.0) {
         return Err(ProbeError::NotFree(NOT_FREE.to_string()));
     }
+    let _turns = turns.ok_or_else(|| failed("no num_turns in reply"))?;
+    let _cost = cost.ok_or_else(|| failed("no total_cost_usd in reply"))?;
     if object.get("is_error").and_then(Value::as_bool) == Some(true) {
         return Err(failed("Claude reported an error"));
     }
@@ -97,17 +114,27 @@ pub fn parse(bytes: &[u8], now: i64) -> Result<Quota, ProbeError> {
     let mut week: Option<(f64, Reset)> = None;
     let mut extras: Vec<(String, f64, Reset)> = Vec::new();
 
-    for line in result.lines() {
+    // Everything from "What's contributing" down is not part of the reading.
+    let visible = result
+        .lines()
+        .take_while(|line| !line.trim().starts_with("What's contributing"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    for line in visible.lines() {
         let line = line.trim();
-        if line.starts_with("What's contributing") {
-            break;
-        }
         if let Some(rest) = line.strip_prefix("Current session:") {
+            if session.is_some() {
+                return Err(failed("more than one session line in the usage text"));
+            }
             session = Some(
                 parse_tail(rest, now)
                     .ok_or_else(|| failed("could not read the session percent"))?,
             );
         } else if let Some(rest) = line.strip_prefix("Current week (all models):") {
+            if week.is_some() {
+                return Err(failed("more than one all-models line in the usage text"));
+            }
             week = Some(
                 parse_tail(rest, now).ok_or_else(|| failed("could not read the weekly percent"))?,
             );
@@ -124,7 +151,7 @@ pub fn parse(bytes: &[u8], now: i64) -> Result<Quota, ProbeError> {
     }
 
     if session.is_none() && week.is_none() && extras.is_empty() {
-        let lower = result.to_lowercase();
+        let lower = visible.to_lowercase();
         if lower.contains("api key") || lower.contains("api usage billing") {
             return Ok(Quota::NoPlanLimits);
         }
@@ -275,6 +302,71 @@ mod tests {
                 "{text} gave {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn only_used_after_the_label_is_a_number() {
+        for text in [
+            "Current session: 84% left",
+            "Current session: 84% usedness",
+            "Current session: 84% used but more",
+            "Current session: 84% used, resets Dec 14 at 12am (Asia/Manila)",
+            "Current session: 84 percent used",
+        ] {
+            let body = format!(
+                r#"{{"is_error":false,"num_turns":0,"total_cost_usd":0,"result":"{text}\nCurrent week (all models): 3% used"}}"#
+            );
+            let error = parse(body.as_bytes(), NOW).unwrap_err();
+            assert!(
+                matches!(error, ProbeError::Failed(_)),
+                "{text} gave {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_reset_is_only_a_dot_separated_resets_segment() {
+        let body = r#"{"is_error":false,"num_turns":0,"total_cost_usd":0,"result":"Current session: 16% used · 3h 19m of 5h · resets Dec 14 at 12am (Asia/Manila)\nCurrent week (all models): 3% used · day 2 of 7 · resets Dec 19 at 1am (Asia/Manila)"}"#.as_bytes();
+        let quota = parse(body, NOW).unwrap();
+        assert_eq!(windows(&quota)[0].resets, Reset::At(1_797_177_600));
+        assert_eq!(windows(&quota)[1].resets, Reset::At(1_797_613_200));
+    }
+
+    #[test]
+    fn a_paid_read_stops_claude_even_when_the_reply_is_broken() {
+        for body in [
+            r#"{"is_error":true,"num_turns":1,"result":"Current session: 16% used"}"#,
+            r#"{"is_error":true,"total_cost_usd":0.5}"#,
+            r#"{"num_turns":1}"#,
+            r#"{"total_cost_usd":0.1,"result":42}"#,
+        ] {
+            let error = parse(body.as_bytes(), NOW).unwrap_err();
+            assert_eq!(error, ProbeError::NotFree(NOT_FREE.to_string()), "{body}");
+        }
+    }
+
+    #[test]
+    fn duplicate_session_or_all_models_lines_are_refused() {
+        for text in [
+            "Current session: 1% used\nCurrent session: 2% used\nCurrent week (all models): 3% used",
+            "Current session: 1% used\nCurrent week (all models): 3% used\nCurrent week (all models): 4% used",
+        ] {
+            let body = format!(
+                r#"{{"is_error":false,"num_turns":0,"total_cost_usd":0,"result":"{text}"}}"#
+            );
+            let error = parse(body.as_bytes(), NOW).unwrap_err();
+            assert!(
+                matches!(error, ProbeError::Failed(_)),
+                "{text} gave {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_below_the_usage_note_cannot_claim_an_api_key() {
+        let body = r#"{"is_error":false,"num_turns":0,"total_cost_usd":0,"result":"No quota lines here\nWhat's contributing to your usage?\nYou are using an API key"}"#.as_bytes();
+        let error = parse(body, NOW).unwrap_err();
+        assert!(matches!(error, ProbeError::Failed(_)), "{error:?}");
     }
 
     #[test]

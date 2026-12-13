@@ -206,9 +206,19 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_fraction_is_refused() {
-        let body = br#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini","buckets":[{"window":"weekly"}]}]}}}"#;
-        assert!(matches!(parse(body), Err(ProbeError::Failed(_))));
+    fn an_enabled_window_without_a_usable_fraction_is_refused() {
+        for body in [
+            r#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini","buckets":[{"window":"weekly"}]}]}}}"#,
+            r#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini","buckets":[{"window":"5h"}]}]}}}"#,
+            r#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini","buckets":[{"window":"5h","remaining_fraction":"0.5"}]}]}}}"#,
+            r#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini","buckets":[{"window":"5h","remaining_fraction":0.5},{"window":"weekly"}]}]}}}"#,
+        ] {
+            let error = parse(body.as_bytes()).unwrap_err();
+            assert!(
+                matches!(error, ProbeError::Failed(_)),
+                "{body} gave {error:?}"
+            );
+        }
     }
 
     #[test]
