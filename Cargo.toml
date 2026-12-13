@@ -77,6 +77,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
 ] }
 objc2-service-management = { version = "0.3.2", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
 block2 = "0.6.2"
+serde = "1"
 serde_json = "1"
 
 [profile.release]

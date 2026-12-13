@@ -1,6 +1,11 @@
 use std::ffi::OsString;
+use std::fmt;
+use std::fs::File;
+use std::io::BufReader;
 use std::path::Path;
 
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::model::{Label, Pool, ProbeError, Quota, Reset, Window};
@@ -11,6 +16,115 @@ use crate::timefmt::parse_claude_when;
 // known that the reply mentions an API key and contains no quota line.
 pub const NOT_FREE: &str =
     "Claude reads are paused: the last one was not free. Restart AI Quota to try again.";
+
+// The CLI saves this next to account details, so only the timestamp is taken.
+const STATE_FILE: &str = ".claude.json";
+const USAGE_CACHE: &str = "cachedUsageUtilization";
+const FETCHED_AT_MS: &str = "fetchedAtMs";
+const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
+const FRESH_SECS: i64 = 15 * 60;
+
+struct FetchTime(Option<f64>);
+
+impl<'de> Deserialize<'de> for FetchTime {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(FetchTimeVisitor)
+    }
+}
+
+struct FetchTimeVisitor;
+
+impl<'de> Visitor<'de> for FetchTimeVisitor {
+    type Value = FetchTime;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<FetchTime, A::Error> {
+        let mut fetched = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == USAGE_CACHE {
+                fetched = map.next_value::<UsageCache>()?.0;
+            } else {
+                // Account details and every other value are skipped, not kept.
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(FetchTime(fetched))
+    }
+}
+
+struct UsageCache(Option<f64>);
+
+impl<'de> Deserialize<'de> for UsageCache {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(UsageCacheVisitor)
+    }
+}
+
+struct UsageCacheVisitor;
+
+impl<'de> Visitor<'de> for UsageCacheVisitor {
+    type Value = UsageCache;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<UsageCache, A::Error> {
+        let mut fetched = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == FETCHED_AT_MS {
+                fetched = map.next_value::<Option<f64>>()?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(UsageCache(fetched))
+    }
+}
+
+/// Reads only the saved fetch time. Any problem gives None, and the caller then
+/// keeps today's behaviour: the reading is treated as current. The error text
+/// is dropped so no part of the file can reach a log or an error.
+fn fetched_at_ms(home: &Path) -> Option<f64> {
+    let file = File::open(home.join(STATE_FILE)).ok()?;
+    if file.metadata().ok()?.len() > MAX_STATE_BYTES {
+        return None;
+    }
+    let mut deserializer = serde_json::Deserializer::from_reader(BufReader::new(file));
+    let FetchTime(fetched) = FetchTime::deserialize(&mut deserializer).ok()?;
+    deserializer.end().ok()?;
+    fetched
+}
+
+/// The check exists because `claude -p /usage` without a network exits 0 and
+/// repeats the numbers saved during an earlier online call. Shown as current,
+/// those old numbers would never be dimmed with their real read time.
+///
+/// Returns the Unix second the numbers were fetched, or `now` when the saved
+/// time is missing or unusable. A saved time older than 15 minutes means the
+/// reply is only a repeat, so the last good numbers must stay instead.
+fn decide(fetched_ms: Option<f64>, now: i64) -> Result<i64, ProbeError> {
+    let Some(ms) = fetched_ms.filter(|ms| ms.is_finite() && *ms > 0.0) else {
+        return Ok(now);
+    };
+    let fetched = ms as i64;
+    let now_ms = now.saturating_mul(1000);
+    if fetched > now_ms {
+        // A clock that disagrees with the file must not make the app fail.
+        return Ok(now);
+    }
+    if now_ms - fetched > FRESH_SECS * 1000 {
+        return Err(failed("Claude repeated an old reading"));
+    }
+    Ok(fetched / 1000)
+}
+
+pub(crate) fn read_at(home: &Path, now: i64) -> Result<i64, ProbeError> {
+    decide(fetched_at_ms(home), now)
+}
 
 fn failed(reason: &str) -> ProbeError {
     ProbeError::Failed(reason.to_string())
@@ -432,5 +546,97 @@ mod tests {
         );
         assert_eq!(spec.timeout, TIMEOUT);
         assert!(matches!(spec.input, ProbeInput::Null));
+    }
+
+    fn temp_home(tag: &str) -> std::path::PathBuf {
+        let home = std::env::temp_dir().join(format!(
+            "ai-quota-claude-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    fn save_state(home: &Path, body: &str) {
+        std::fs::write(home.join(".claude.json"), body).unwrap();
+    }
+
+    fn state_with(ms: i64) -> String {
+        format!(r#"{{"cachedUsageUtilization":{{"fetchedAtMs":{ms}}}}}"#)
+    }
+
+    #[test]
+    fn a_fresh_saved_time_becomes_the_read_time() {
+        let home = temp_home("fresh");
+        let fetched = NOW - 5 * 60;
+        save_state(&home, &state_with(fetched * 1000));
+        assert_eq!(read_at(&home, NOW), Ok(fetched));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn exactly_fifteen_minutes_is_still_fresh() {
+        let home = temp_home("fifteen");
+        let fetched = NOW - 15 * 60;
+        save_state(&home, &state_with(fetched * 1000));
+        assert_eq!(read_at(&home, NOW), Ok(fetched));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn just_over_fifteen_minutes_is_a_repeat() {
+        let home = temp_home("old");
+        let fetched = NOW - 15 * 60 - 1;
+        save_state(&home, &state_with(fetched * 1000));
+        assert_eq!(
+            read_at(&home, NOW),
+            Err(failed("Claude repeated an old reading"))
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_missing_state_file_keeps_the_reading_current() {
+        let home = temp_home("missing");
+        assert_eq!(read_at(&home, NOW), Ok(NOW));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_unusable_saved_time_keeps_the_reading_current() {
+        let nested = format!(
+            r#"{{"other":{{"cachedUsageUtilization":{{"fetchedAtMs":{}}}}}}}"#,
+            (NOW - 60 * 60) * 1000
+        );
+        for (tag, body) in [
+            (
+                "empty-cache",
+                r#"{"cachedUsageUtilization":{}}"#.to_string(),
+            ),
+            (
+                "string",
+                r#"{"cachedUsageUtilization":{"fetchedAtMs":"1797180000000"}}"#.to_string(),
+            ),
+            ("broken", r#"{"cachedUsageUtilization":"#.to_string()),
+            ("zero", state_with(0)),
+            ("nested", nested),
+        ] {
+            let home = temp_home(tag);
+            save_state(&home, &body);
+            assert_eq!(read_at(&home, NOW), Ok(NOW), "{tag}");
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
+
+    #[test]
+    fn a_saved_time_in_the_future_keeps_the_reading_current() {
+        let home = temp_home("future");
+        save_state(&home, &state_with((NOW + 60) * 1000));
+        assert_eq!(read_at(&home, NOW), Ok(NOW));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

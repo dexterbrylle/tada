@@ -148,10 +148,13 @@ fn probe_vendor(item: &Installed, env: &ProbeEnv) -> Result<Reading, ProbeError>
         Vendor::Antigravity => antigravity::parse(&bytes)?,
         Vendor::DeepSeek => deepseek::parse(&bytes)?,
     };
-    Ok(Reading {
-        quota,
-        read_at: SystemTime::now(),
-    })
+    let read_at = match item.vendor {
+        Vendor::Claude => {
+            UNIX_EPOCH + Duration::from_secs(claude::read_at(&env.home, now_unix())? as u64)
+        }
+        _ => SystemTime::now(),
+    };
+    Ok(Reading { quota, read_at })
 }
 
 pub fn apply(rows: &mut Vec<Row>, event: &Event) {
@@ -434,6 +437,62 @@ mod tests {
             assert_eq!(error, &ProbeError::NotFree(claude::NOT_FREE.to_string()));
         }
         assert_eq!(rows[0].error, Some(errors[1].clone()));
+        assert_eq!(rows[0].last_good, Some(good));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_stale_saved_time_fails_but_the_last_good_reading_stays() {
+        let home = std::env::temp_dir().join(format!(
+            "ai-quota-refresh-stale-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        let script = home.join(".local/bin/claude");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat '{}/tests/fixtures/claude.json'\n",
+                env!("CARGO_MANIFEST_DIR")
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let save_fetched = |secs: i64| {
+            std::fs::write(
+                home.join(".claude.json"),
+                format!(
+                    r#"{{"cachedUsageUtilization":{{"fetchedAtMs":{}}}}}"#,
+                    secs * 1000
+                ),
+            )
+            .unwrap();
+        };
+
+        let mut refresher = Refresher::with_search(home.clone(), vec![home.join(".local/bin")]);
+        let mut rows: Vec<Row> = Vec::new();
+        let fetched = now_unix() - 60;
+        save_fetched(fetched);
+        refresher.run_once(Trigger::Timer, &mut |event| apply(&mut rows, &event));
+        let good = rows[0].last_good.clone().expect("the first read is kept");
+        assert_eq!(good.read_at, time(fetched as u64));
+        assert_eq!(rows[0].error, None);
+
+        save_fetched(now_unix() - 20 * 60);
+        refresher.run_once(Trigger::Timer, &mut |event| apply(&mut rows, &event));
+        assert_eq!(
+            rows[0].error,
+            Some(ProbeError::Failed("Claude repeated an old reading".into()))
+        );
         assert_eq!(rows[0].last_good, Some(good));
         let _ = std::fs::remove_dir_all(&home);
     }

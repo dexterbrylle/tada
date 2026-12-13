@@ -43,6 +43,9 @@ The app never touches the `Claude Code-credentials` Keychain item, the tokens in
 does its own authentication. A key stored by a command (a value starting with `!`) is not
 run; DeepSeek then shows "Key is stored by a command, not supported".
 
+It also reads only the saved fetch time (`cachedUsageUtilization.fetchedAtMs`) from
+`~/.claude.json`, to tell a repeated old Claude reading from a current one.
+
 ## Project layout
 
 | Path | Job |
