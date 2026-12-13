@@ -21,14 +21,22 @@ fn failed(reason: &str) -> ProbeError {
     ProbeError::Failed(reason.to_string())
 }
 
-/// True once a JSON line carrying `"id": 2` is complete in the captured output.
+/// True for a JSON-RPC response to request id 2: an object with id 2, no
+/// `method`, and either a `result` or a non-null `error`. A notification that
+/// happens to carry id 2, or `"error": null`, is not a reply.
+fn is_reply_to_limits(value: &Value) -> bool {
+    value.get("id").and_then(Value::as_i64) == Some(2)
+        && value.get("method").is_none()
+        && (value.get("result").is_some()
+            || value.get("error").is_some_and(|error| !error.is_null()))
+}
+
+/// True once a JSON line carrying the reply to id 2 is complete in the output.
 fn reply_seen(bytes: &[u8]) -> bool {
-    String::from_utf8_lossy(bytes).lines().any(|line| {
-        serde_json::from_str::<Value>(line.trim())
-            .ok()
-            .and_then(|value| value.get("id").and_then(Value::as_i64))
-            == Some(2)
-    })
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .any(|value| is_reply_to_limits(&value))
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Quota, ProbeError> {
@@ -36,10 +44,10 @@ pub fn parse(bytes: &[u8]) -> Result<Quota, ProbeError> {
     let reply = text
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
-        .find(|value| value.get("id").and_then(Value::as_i64) == Some(2))
+        .find(is_reply_to_limits)
         .ok_or_else(|| failed("Codex did not answer the limits request"))?;
 
-    if let Some(error) = reply.get("error") {
+    if let Some(error) = reply.get("error").filter(|error| !error.is_null()) {
         let message = error
             .get("message")
             .and_then(Value::as_str)
@@ -77,28 +85,35 @@ pub fn parse(bytes: &[u8]) -> Result<Quota, ProbeError> {
             .get("usedPercent")
             .and_then(Value::as_f64)
             .ok_or_else(|| failed("a Codex window has no used percent"))?;
+        // Below zero is not a value the service can mean, so refuse it; above
+        // 100 is clamped to 0% left by left_from_used.
+        if used < 0.0 {
+            return Err(failed("a Codex window has a negative used percent"));
+        }
         let left_pct = crate::model::left_from_used(used)
             .ok_or_else(|| failed("a Codex window has an unreadable used percent"))?;
         let resets = match window.get("resetsAt").and_then(Value::as_i64) {
             Some(at) => Reset::At(at),
             None => Reset::Unknown,
         };
-        match label {
-            Label::FiveHour if five_hour.is_none() => {
-                five_hour = Some(Window {
-                    label,
-                    left_pct,
-                    resets,
-                    in_icon: true,
-                });
+        let read = Window {
+            label,
+            left_pct,
+            resets,
+            in_icon: true,
+        };
+        match read.label {
+            Label::FiveHour => {
+                if five_hour.is_some() {
+                    return Err(failed("the Codex reply has two 5-hour windows"));
+                }
+                five_hour = Some(read);
             }
-            Label::Week if week.is_none() => {
-                week = Some(Window {
-                    label,
-                    left_pct,
-                    resets,
-                    in_icon: true,
-                });
+            Label::Week => {
+                if week.is_some() {
+                    return Err(failed("the Codex reply has two weekly windows"));
+                }
+                week = Some(read);
             }
             _ => {}
         }
@@ -267,6 +282,51 @@ mod tests {
     }
 
     #[test]
+    fn only_a_response_to_id_two_is_a_reply() {
+        assert!(reply_seen(br#"{"id":2,"result":{}}"#));
+        assert!(reply_seen(br#"{"id":2,"error":{"message":"x"}}"#));
+        assert!(!reply_seen(
+            br#"{"id":2,"method":"account/rateLimits/read","result":{}}"#
+        ));
+        assert!(!reply_seen(br#"{"id":2,"error":null}"#));
+        assert!(!reply_seen(br#"{"id":1,"result":{}}"#));
+        assert!(parse(br#"{"id":2,"result":{},"error":null}"#).is_err());
+    }
+
+    #[test]
+    fn a_null_error_is_not_an_error() {
+        let body = br#"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":5,"windowDurationMins":300}}},"error":null}"#;
+        assert_eq!(windows(&parse(body).unwrap())[0].left_pct, 95);
+        // A notification carrying id 2 is skipped in favour of the response.
+        let body = br#"{"id":2,"method":"account/rateLimits/read","result":{}}
+{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":5,"windowDurationMins":300}}}}"#;
+        assert_eq!(windows(&parse(body).unwrap())[0].left_pct, 95);
+    }
+
+    #[test]
+    fn a_second_window_of_the_same_length_is_ambiguous() {
+        for body in [
+            r#"{"id":2,"result":{"rateLimits":{"a":{"usedPercent":5,"windowDurationMins":300},"b":{"usedPercent":6,"windowDurationMins":300}}}}"#,
+            r#"{"id":2,"result":{"rateLimits":{"a":{"usedPercent":5,"windowDurationMins":10080},"b":{"usedPercent":6,"windowDurationMins":10080}}}}"#,
+        ] {
+            let error = parse(body.as_bytes()).unwrap_err();
+            assert!(
+                matches!(error, ProbeError::Failed(_)),
+                "{body} gave {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn impossible_percentages_are_refused_or_clamped() {
+        let negative = br#"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":-0.5,"windowDurationMins":300}}}}"#;
+        assert!(matches!(parse(negative), Err(ProbeError::Failed(_))));
+        // Above 100 is not refused: it is a used-up window, 0% left.
+        let over = br#"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":150,"windowDurationMins":300}}}}"#;
+        assert_eq!(windows(&parse(over).unwrap())[0].left_pct, 0);
+    }
+
+    #[test]
     fn the_spec_keeps_stdin_open_until_the_reply() {
         let env = ProbeEnv {
             home: std::path::PathBuf::from("/Users/user"),
@@ -282,8 +342,10 @@ mod tests {
                 assert!(done(
                     b"{\"id\":1,\"result\":{}}\n{\"id\":2,\"result\":{}}\n"
                 ));
-                // A partial line must not count as a reply.
+                // A partial line, a notification and a null error are not replies.
                 assert!(!done(b"{\"id\":2,\"result\":"));
+                assert!(!done(b"{\"id\":2,\"method\":\"x\",\"result\":{}}\n"));
+                assert!(!done(b"{\"id\":2,\"error\":null}\n"));
             }
             _ => panic!("expected an interactive probe"),
         }

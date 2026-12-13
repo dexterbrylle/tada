@@ -43,6 +43,20 @@ fn floor_div(a: i64, b: i64) -> i64 {
     }
 }
 
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn date_exists(year: i64, month: u32, day: u32) -> bool {
+    (1..=days_in_month(year, month)).contains(&day)
+}
+
 fn offset_of(zone: &NSTimeZone, at: i64) -> i64 {
     autoreleasepool(|_| {
         let date = NSDate::dateWithTimeIntervalSince1970(at as f64);
@@ -106,7 +120,7 @@ pub fn parse_rfc3339(s: &str) -> Option<i64> {
     let year: i64 = date_parts.next()?.parse().ok()?;
     let month = parse_u32(date_parts.next()?)?;
     let day = parse_u32(date_parts.next()?)?;
-    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if date_parts.next().is_some() || !date_exists(year, month, day) {
         return None;
     }
 
@@ -118,8 +132,12 @@ pub fn parse_rfc3339(s: &str) -> Option<i64> {
     if time_parts.next().is_some() || hour > 23 || minute > 59 {
         return None;
     }
-    let second = parse_u32(second_text.split('.').next()?)?;
-    if second > 60 {
+    let (second_text, fraction) = match second_text.split_once('.') {
+        Some((second, fraction)) => (second, Some(fraction)),
+        None => (second_text, None),
+    };
+    let second = parse_u32(second_text)?;
+    if second > 60 || fraction.is_some_and(|digits| !all_digits(digits)) {
         return None;
     }
 
@@ -175,7 +193,7 @@ fn parse_clock(text: &str) -> Option<(u32, u32)> {
         None => (rest, 0),
     };
     let hour = parse_u32(hour_text)?;
-    if hour > 12 || minute > 59 {
+    if !(1..=12).contains(&hour) || minute > 59 {
         return None;
     }
     Some((hour % 12 + meridiem * 12, minute))
@@ -196,19 +214,35 @@ fn split_claude_when(s: &str) -> Option<(&str, &str, &str)> {
     }
 }
 
+/// The instant of a wall-clock time in a zone. The offset is looked up at the
+/// instant it applies to, so a wall time near a daylight-saving change lands on
+/// the right side of it. A time that occurs twice may pick either instant; a
+/// skipped time settles on the instant the offset guess gives, without failing.
+fn instant_of(zone: &str, naive: i64, guess: i64) -> Option<i64> {
+    let mut at = naive - guess;
+    for _ in 0..3 {
+        let next = naive - named_offset(zone, at)?;
+        if next == at {
+            break;
+        }
+        at = next;
+    }
+    Some(at)
+}
+
 pub fn parse_claude_when(s: &str, now: i64) -> Option<i64> {
     let (date_text, clock_text, zone) = split_claude_when(s)?;
     let (hour, minute) = parse_clock(clock_text)?;
+    let guess = named_offset(zone, now)?;
 
     if date_text.is_empty() {
         // No date: the time of day nearest to now, in that zone.
-        let offset = named_offset(zone, now)?;
-        let days = floor_div(now + offset, 86400);
+        let days = floor_div(now + guess, 86400);
         let mut best: Option<i64> = None;
         for delta in -2i64..=2 {
             let candidate_days = days + delta;
             let naive = candidate_days * 86400 + hour as i64 * 3600 + minute as i64 * 60;
-            let at = naive - named_offset(zone, naive)?;
+            let at = instant_of(zone, naive, guess)?;
             if best.is_none_or(|b| (at - now).abs() < (b - now).abs()) {
                 best = Some(at);
             }
@@ -219,17 +253,20 @@ pub fn parse_claude_when(s: &str, now: i64) -> Option<i64> {
     let (month_text, day_text) = date_text.split_once(' ')?;
     let month = month_index(month_text)?;
     let day = parse_u32(day_text)?;
-    if !(1..=31).contains(&day) {
+    if day > 31 {
         return None;
     }
 
-    let offset = named_offset(zone, now)?;
-    let (current_year, ..) = civil_from_days(floor_div(now + offset, 86400));
+    let (current_year, ..) = civil_from_days(floor_div(now + guess, 86400));
     let mut best: Option<i64> = None;
     for year in [current_year - 1, current_year, current_year + 1] {
+        // Feb 30, or Feb 29 outside a leap year, must not roll into March.
+        if !date_exists(year, month, day) {
+            continue;
+        }
         let naive =
             days_from_civil(year, month, day) * 86400 + hour as i64 * 3600 + minute as i64 * 60;
-        let at = naive - named_offset(zone, naive)?;
+        let at = instant_of(zone, naive, guess)?;
         if best.is_none_or(|b| (at - now).abs() < (b - now).abs()) {
             best = Some(at);
         }
@@ -401,6 +438,80 @@ mod tests {
             parse_claude_when("4pm (Asia/Manila)", now),
             parse_rfc3339("2026-12-13T08:00:00Z")
         );
+    }
+
+    #[test]
+    fn a_date_that_does_not_exist_is_refused() {
+        assert_eq!(parse_rfc3339("2026-02-30T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339("2025-02-29T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339("2024-02-29T00:00:00Z"), Some(1_709_164_800));
+        assert_eq!(parse_rfc3339("2026-04-31T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339("2026-06-31T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339("2026-02-28T00:00:00Z"), Some(1_772_236_800));
+        // A fraction must be digits.
+        assert_eq!(parse_rfc3339("2026-12-20T04:13:57.abcZ"), None);
+        assert_eq!(parse_rfc3339("2026-12-20T04:13:57.Z"), None);
+        assert_eq!(parse_rfc3339("2026-12-20T04:13:57.1aZ"), None);
+    }
+
+    #[test]
+    fn clocks_are_on_a_twelve_hour_face() {
+        assert_eq!(parse_clock("12am"), Some((0, 0)));
+        assert_eq!(parse_clock("12pm"), Some((12, 0)));
+        assert_eq!(parse_clock("1am"), Some((1, 0)));
+        assert_eq!(parse_clock("11:59pm"), Some((23, 59)));
+        assert_eq!(parse_clock("0am"), None);
+        assert_eq!(parse_clock("0pm"), None);
+        assert_eq!(parse_clock("13pm"), None);
+        assert_eq!(parse_clock("4:60pm"), None);
+    }
+
+    #[test]
+    fn claude_when_handles_daylight_saving() {
+        // 2026-03-08 is the US spring-forward day: 2am becomes 3am.
+        let now = parse_rfc3339("2026-03-08T10:30:00Z").unwrap();
+        // 4am is after the change, so it is PDT (UTC-7): 11:00Z.
+        assert_eq!(
+            parse_claude_when("Mar 8 at 4am (America/Los_Angeles)", now),
+            parse_rfc3339("2026-03-08T11:00:00Z")
+        );
+        assert_eq!(
+            parse_claude_when("4am (America/Los_Angeles)", now),
+            parse_rfc3339("2026-03-08T11:00:00Z")
+        );
+        // 2026-04-04 is the evening before Sydney falls back: still AEDT (UTC+11).
+        let now = parse_rfc3339("2026-04-04T06:00:00Z").unwrap();
+        assert_eq!(
+            parse_claude_when("Apr 4 at 8pm (Australia/Sydney)", now),
+            parse_rfc3339("2026-04-04T09:00:00Z")
+        );
+        assert_eq!(
+            parse_claude_when("8pm (Australia/Sydney)", now),
+            parse_rfc3339("2026-04-04T09:00:00Z")
+        );
+    }
+
+    #[test]
+    fn a_skipped_wall_time_still_resolves() {
+        // 2:30am never happens on 2026-03-08 in Los Angeles.
+        let now = parse_rfc3339("2026-03-08T10:30:00Z").unwrap();
+        assert!(parse_claude_when("Mar 8 at 2:30am (America/Los_Angeles)", now).is_some());
+        assert!(parse_claude_when("2:30am (America/Los_Angeles)", now).is_some());
+    }
+
+    #[test]
+    fn claude_when_skips_years_without_the_date() {
+        // Feb 29 2028 00:00 in Manila (UTC+8) is 2028-02-28 16:00 UTC.
+        let now = parse_rfc3339("2027-01-05T00:00:00Z").unwrap();
+        assert_eq!(
+            parse_claude_when("Feb 29 at 12am (Asia/Manila)", now),
+            parse_rfc3339("2028-02-28T16:00:00Z")
+        );
+        // No candidate year has a Feb 30, so the text is not a time.
+        assert_eq!(parse_claude_when("Feb 30 at 12am (Asia/Manila)", now), None);
+        // A 2026-now Feb 29 has only 2025, 2026 and 2027 as candidates.
+        let now = parse_rfc3339("2026-06-01T00:00:00Z").unwrap();
+        assert_eq!(parse_claude_when("Feb 29 at 12am (Asia/Manila)", now), None);
     }
 
     #[test]

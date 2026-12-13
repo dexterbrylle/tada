@@ -55,7 +55,6 @@ pub fn detect(
     shell: &dyn Fn(&str) -> Option<PathBuf>,
 ) -> Vec<Installed> {
     let mut installed = Vec::new();
-    let mut shell_used = false;
 
     for vendor in Vendor::ALL {
         let (name, marker) = match vendor {
@@ -74,17 +73,13 @@ pub fn detect(
         };
 
         // The setup marker comes first: a vendor that was never set up costs no
-        // search and never reaches the login shell.
+        // search and never reaches the login shell. The shell is asked at most
+        // once for each program missing from the folders.
         if !marker.exists() {
             continue;
         }
-        let found = find_program(search, name).or_else(|| {
-            if shell_used {
-                return None;
-            }
-            shell_used = true;
-            shell(name).filter(|path| path.is_absolute() && executable_file(path))
-        });
+        let found = find_program(search, name)
+            .or_else(|| shell(name).filter(|path| path.is_absolute() && executable_file(path)));
         if let Some(program) = found {
             installed.push(Installed {
                 vendor,
@@ -95,6 +90,35 @@ pub fn detect(
     installed
 }
 
+const PATH_MARKER: &str = "AI_QUOTA_PATH:";
+
+fn shell_spec(home: &Path, name: &str) -> ProbeSpec {
+    ProbeSpec {
+        program: PathBuf::from("/bin/zsh"),
+        // command -v prints nothing on failure, and the marker keeps a profile's
+        // own output from being read as the answer.
+        args: vec![
+            OsString::from("-lc"),
+            OsString::from(format!(
+                "if p=$(command -v {name} 2>/dev/null); then printf '{PATH_MARKER}%s\\n' \"$p\"; fi"
+            )),
+        ],
+        env: vec![(OsString::from("HOME"), home.as_os_str().to_os_string())],
+        work_dir: home.join("Library/Application Support/AI Quota/work"),
+        input: ProbeInput::Null,
+        timeout: TIMEOUT,
+    }
+}
+
+fn marked_path(output: &[u8]) -> Option<PathBuf> {
+    let text = String::from_utf8_lossy(output);
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix(PATH_MARKER))
+        .map(str::trim)
+        .map(PathBuf::from)
+        .find(|path| path.is_absolute() && executable_file(path))
+}
+
 pub fn shell_lookup(name: &str) -> Option<PathBuf> {
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return None;
@@ -102,26 +126,9 @@ pub fn shell_lookup(name: &str) -> Option<PathBuf> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"));
-    let spec = ProbeSpec {
-        program: PathBuf::from("/bin/zsh"),
-        args: vec![
-            OsString::from("-lc"),
-            OsString::from(format!("command -v {name}")),
-        ],
-        env: vec![(OsString::from("HOME"), home.as_os_str().to_os_string())],
-        work_dir: std::env::temp_dir().join("ai-quota-shell"),
-        input: ProbeInput::Null,
-        timeout: TIMEOUT,
-    };
+    let spec = shell_spec(&home, name);
     let output = crate::probe::run(&spec).ok()?;
-    let text = String::from_utf8_lossy(&output);
-    // A login shell may print startup text; the answer is an absolute path.
-    text.lines()
-        .rev()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(PathBuf::from)
-        .find(|path| path.is_absolute() && executable_file(path))
+    marked_path(&output)
 }
 
 #[cfg(test)]
@@ -192,29 +199,74 @@ mod tests {
     }
 
     #[test]
-    fn the_shell_is_only_asked_for_a_set_up_program_missing_from_the_folders() {
+    fn the_shell_is_asked_once_per_missing_program() {
         let home = temp_home("shell");
         let search = vec![home.join(".local/bin")];
         std::fs::create_dir_all(home.join(".claude")).unwrap();
         std::fs::create_dir_all(home.join(".codex")).unwrap();
         std::fs::write(home.join(".codex/auth.json"), "not json, never opened").unwrap();
-        let fake = home.join("bin/claude");
-        make_executable(&fake);
+        let claude = home.join("bin/claude");
+        let codex = home.join("bin/codex");
+        make_executable(&claude);
+        make_executable(&codex);
 
-        let calls = Cell::new(0);
+        let calls = std::cell::RefCell::new(Vec::new());
         let shell = |name: &str| {
-            calls.set(calls.get() + 1);
-            if name == "claude" {
-                Some(fake.clone())
-            } else {
-                Some(home.join("bin/../bin/codex"))
-            }
+            calls.borrow_mut().push(name.to_string());
+            Some(home.join("bin").join(name))
         };
         let found = detect(&home, &search, &shell);
-        assert_eq!(calls.get(), 1, "at most one shell lookup per detect call");
-        assert_eq!(found.len(), 1);
+        // One lookup per program, in vendor order, so both are found.
+        assert_eq!(&*calls.borrow(), &["claude", "codex"]);
+        assert_eq!(found.len(), 2);
         assert_eq!(found[0].vendor, Vendor::Claude);
-        assert_eq!(found[0].program.as_deref(), Some(fake.as_path()));
+        assert_eq!(found[0].program.as_deref(), Some(claude.as_path()));
+        assert_eq!(found[1].vendor, Vendor::Codex);
+        assert_eq!(found[1].program.as_deref(), Some(codex.as_path()));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_program_in_the_folders_needs_no_shell_lookup() {
+        let home = temp_home("noshell");
+        let search = vec![home.join(".local/bin")];
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        make_executable(&home.join(".local/bin/claude"));
+
+        let calls = Cell::new(0);
+        let shell = |_: &str| {
+            calls.set(calls.get() + 1);
+            None
+        };
+        assert_eq!(detect(&home, &search, &shell).len(), 1);
+        assert_eq!(calls.get(), 0);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_shell_command_marks_its_answer() {
+        let home = Path::new("/Users/user");
+        let spec = shell_spec(home, "claude");
+        assert_eq!(
+            spec.work_dir,
+            home.join("Library/Application Support/AI Quota/work")
+        );
+        let command = spec.args[1].to_string_lossy().into_owned();
+        assert!(command.contains("command -v claude"), "{command}");
+        assert!(command.contains(PATH_MARKER), "{command}");
+        assert!(command.contains("2>/dev/null"), "{command}");
+    }
+
+    #[test]
+    fn a_profile_line_is_never_taken_for_the_answer() {
+        let home = temp_home("marked");
+        let real = home.join("bin/claude");
+        make_executable(&real);
+        let output = format!("Welcome to zsh\n/bin/ls\n{PATH_MARKER}{}\n", real.display());
+        assert_eq!(marked_path(output.as_bytes()), Some(real.clone()));
+        // An unmarked absolute executable line is profile noise.
+        let output = format!("/bin/ls\n{PATH_MARKER}claude\n");
+        assert_eq!(marked_path(output.as_bytes()), None);
         let _ = std::fs::remove_dir_all(&home);
     }
 

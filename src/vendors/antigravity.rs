@@ -71,6 +71,10 @@ pub fn parse(bytes: &[u8]) -> Result<Quota, ProbeError> {
                 .get("remaining_fraction")
                 .and_then(Value::as_f64)
                 .ok_or_else(|| failed("an Antigravity window has no remaining fraction"))?;
+            // Outside 0..=1 is impossible; 0.001 of float noise is tolerated.
+            if !(-0.001..=1.001).contains(&fraction) {
+                return Err(failed("an Antigravity window is outside 0 to 1"));
+            }
             let left_pct = crate::model::left_from_fraction(fraction)
                 .ok_or_else(|| failed("an Antigravity window has an unreadable fraction"))?;
             let resets = match bucket
@@ -89,8 +93,18 @@ pub fn parse(bytes: &[u8]) -> Result<Quota, ProbeError> {
             };
             // The JSON lists weekly first; the menu wants 5-hour first.
             match window.label {
-                Label::FiveHour if five_hour.is_none() => five_hour = Some(window),
-                Label::Week if week.is_none() => week = Some(window),
+                Label::FiveHour => {
+                    if five_hour.is_some() {
+                        return Err(failed("an Antigravity group has two 5-hour windows"));
+                    }
+                    five_hour = Some(window);
+                }
+                Label::Week => {
+                    if week.is_some() {
+                        return Err(failed("an Antigravity group has two weekly windows"));
+                    }
+                    week = Some(window);
+                }
                 _ => {}
             }
         }
@@ -218,6 +232,50 @@ mod tests {
                 matches!(error, ProbeError::Failed(_)),
                 "{body} gave {error:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_second_window_of_the_same_length_is_ambiguous() {
+        for body in [
+            r#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini","buckets":[{"window":"5h","remaining_fraction":0.5},{"window":"5h","remaining_fraction":0.4}]}]}}}"#,
+            r#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini","buckets":[{"window":"weekly","remaining_fraction":0.5},{"window":"weekly","remaining_fraction":0.4}]}]}}}"#,
+        ] {
+            let error = parse(body.as_bytes()).unwrap_err();
+            assert!(
+                matches!(error, ProbeError::Failed(_)),
+                "{body} gave {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_disabled_duplicate_does_not_count() {
+        let body = br#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini","buckets":[{"window":"5h","disabled":true},{"window":"5h","remaining_fraction":0.5}]}]}}}"#;
+        let quota = parse(body).unwrap();
+        assert_eq!(pools(&quota)[0].windows.len(), 1);
+        assert_eq!(pools(&quota)[0].windows[0].left_pct, 50);
+    }
+
+    #[test]
+    fn an_impossible_fraction_is_refused() {
+        for fraction in ["-0.01", "1.01", "-5", "2"] {
+            let body = format!(
+                r#"{{"status":"SUCCESS","command":{{"data":{{"groups":[{{"name":"Gemini","buckets":[{{"window":"5h","remaining_fraction":{fraction}}}]}}]}}}}}}"#
+            );
+            let error = parse(body.as_bytes()).unwrap_err();
+            assert!(
+                matches!(error, ProbeError::Failed(_)),
+                "{fraction} gave {error:?}"
+            );
+        }
+        // Float noise within 0.001 of the ends is still accepted.
+        for (fraction, expected) in [("1.0005", 100), ("-0.0005", 0)] {
+            let body = format!(
+                r#"{{"status":"SUCCESS","command":{{"data":{{"groups":[{{"name":"Gemini","buckets":[{{"window":"5h","remaining_fraction":{fraction}}}]}}]}}}}}}"#
+            );
+            let quota = parse(body.as_bytes()).unwrap();
+            assert_eq!(pools(&quota)[0].windows[0].left_pct, expected);
         }
     }
 
