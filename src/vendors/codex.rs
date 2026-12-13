@@ -200,7 +200,7 @@ mod tests {
         assert_eq!(windows[1].label, Label::Week);
         assert_eq!(windows[1].left_pct, 99);
         assert_eq!(windows[1].resets, Reset::At(1_797_728_594));
-        // A single pool reads its lowest window.
+        // The 5-hour window is the shown value; the weekly window plays no part.
         assert_eq!(vendor_value(&quota), Some(98));
         match &quota {
             Quota::Pools { reset_credit, .. } => {

@@ -185,7 +185,7 @@ mod tests {
         assert_eq!(third_party[0].left_pct, 0);
         assert_eq!(pool_value(&pools[1]), Some(0));
 
-        // The bar shows the best pool, not the worst, and a pool is its lowest window.
+        // The bar shows the best 5-hour window: Gemini has one, the other pool does not.
         assert_eq!(vendor_value(&quota), Some(80));
     }
 

@@ -100,19 +100,35 @@ pub struct Row {
     pub error: Option<ProbeError>,
 }
 
-pub fn pool_value(pool: &Pool) -> Option<u8> {
-    pool.windows
-        .iter()
-        .filter(|window| window.in_icon)
-        .map(|window| window.left_pct)
-        .min()
+fn icon_windows(pool: &Pool) -> impl Iterator<Item = &Window> {
+    pool.windows.iter().filter(|window| window.in_icon)
 }
 
+/// The user chose the 5-hour quota for the bar: a pool's 5-hour window if it
+/// has one, otherwise its lowest window.
+pub fn pool_value(pool: &Pool) -> Option<u8> {
+    let five_hour = icon_windows(pool)
+        .filter(|window| window.label == Label::FiveHour)
+        .map(|window| window.left_pct)
+        .max();
+    five_hour.or_else(|| icon_windows(pool).map(|window| window.left_pct).min())
+}
+
+/// The highest 5-hour value among the pools. Weekly windows take no part while
+/// any pool has a 5-hour window; only a vendor without one falls back to the
+/// highest pool value.
 pub fn vendor_value(quota: &Quota) -> Option<u8> {
-    match quota {
-        Quota::Pools { pools, .. } => pools.iter().filter_map(pool_value).max(),
-        Quota::Balance { .. } | Quota::NoPlanLimits => None,
-    }
+    let pools = match quota {
+        Quota::Pools { pools, .. } => pools,
+        Quota::Balance { .. } | Quota::NoPlanLimits => return None,
+    };
+    let five_hour = pools
+        .iter()
+        .flat_map(icon_windows)
+        .filter(|window| window.label == Label::FiveHour)
+        .map(|window| window.left_pct)
+        .max();
+    five_hour.or_else(|| pools.iter().filter_map(pool_value).max())
 }
 
 pub fn is_low_pct(pct: u8) -> bool {
@@ -248,7 +264,8 @@ mod tests {
                 window(Label::Other("Extra".into()), 1, false),
             ],
         };
-        assert_eq!(pool_value(&pool), Some(12));
+        // The 5-hour window wins even though the weekly value is lower.
+        assert_eq!(pool_value(&pool), Some(40));
 
         let none = Pool {
             name: None,
@@ -278,6 +295,110 @@ mod tests {
             None
         );
         assert_eq!(vendor_value(&Quota::NoPlanLimits), None);
+    }
+
+    fn one_pool(five_hour: Option<u8>, week: Option<u8>) -> Quota {
+        let mut windows = Vec::new();
+        if let Some(pct) = five_hour {
+            windows.push(window(Label::FiveHour, pct, true));
+        }
+        if let Some(pct) = week {
+            windows.push(window(Label::Week, pct, true));
+        }
+        Quota::Pools {
+            pools: vec![Pool {
+                name: None,
+                windows,
+            }],
+            reset_credit: None,
+        }
+    }
+
+    #[test]
+    fn the_five_hour_window_is_the_shown_value() {
+        assert_eq!(vendor_value(&one_pool(Some(97), Some(92))), Some(97));
+        assert_eq!(vendor_value(&one_pool(Some(97), Some(3))), Some(97));
+        assert_eq!(vendor_value(&one_pool(Some(0), Some(90))), Some(0));
+    }
+
+    #[test]
+    fn a_weekly_only_pool_does_not_beat_a_five_hour_window() {
+        let quota = |weekly: u8| Quota::Pools {
+            pools: vec![
+                Pool {
+                    name: Some("Gemini".into()),
+                    windows: vec![
+                        window(Label::FiveHour, 64, true),
+                        window(Label::Week, 87, true),
+                    ],
+                },
+                Pool {
+                    name: Some("Claude and GPT".into()),
+                    windows: vec![window(Label::Week, weekly, true)],
+                },
+            ],
+            reset_credit: None,
+        };
+        assert_eq!(vendor_value(&quota(95)), Some(64));
+        assert_eq!(vendor_value(&quota(0)), Some(64));
+    }
+
+    #[test]
+    fn a_vendor_without_a_five_hour_window_reads_its_lowest_window() {
+        let quota = Quota::Pools {
+            pools: vec![
+                Pool {
+                    name: None,
+                    windows: vec![window(Label::Week, 40, true)],
+                },
+                Pool {
+                    name: None,
+                    windows: vec![window(Label::Week, 12, true)],
+                },
+            ],
+            reset_credit: None,
+        };
+        assert_eq!(
+            pool_value(&Pool {
+                name: None,
+                windows: vec![window(Label::Week, 40, true)],
+            }),
+            Some(40)
+        );
+        assert_eq!(vendor_value(&quota), Some(40));
+    }
+
+    #[test]
+    fn five_hour_windows_outside_the_bar_are_ignored() {
+        let pool = Pool {
+            name: None,
+            windows: vec![
+                window(Label::FiveHour, 90, false),
+                window(Label::Week, 20, true),
+            ],
+        };
+        assert_eq!(pool_value(&pool), Some(20));
+        assert_eq!(
+            vendor_value(&Quota::Pools {
+                pools: vec![pool],
+                reset_credit: None,
+            }),
+            Some(20)
+        );
+    }
+
+    #[test]
+    fn the_accessibility_label_shows_the_five_hour_window() {
+        let now = SystemTime::now();
+        let rows = vec![Row {
+            vendor: Vendor::Claude,
+            last_good: Some(reading(
+                one_pool(Some(97), Some(92)),
+                Duration::from_secs(60),
+            )),
+            error: None,
+        }];
+        assert_eq!(accessibility_label(&rows, now), "Claude 97% left");
     }
 
     #[test]
