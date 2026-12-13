@@ -28,6 +28,10 @@ fn cents_from_text(text: &str) -> Option<u32> {
     if !whole.bytes().all(|b| b.is_ascii_digit()) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
+    // "", "-" and "-." hold no digit, so they are not numbers at all.
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
     if negative {
         return Some(0);
     }
@@ -104,12 +108,18 @@ fn read_key(home: &Path) -> Result<String, ProbeError> {
 pub fn spec(home: &Path, env: &ProbeEnv) -> Result<ProbeSpec, ProbeError> {
     let key = read_key(home)?;
     // The key travels on stdin so it never appears in the process list.
+    // -q first: curl also reads ~/.curlrc before its arguments, and a proxy or
+    // url setting there would receive the key. -q is only honoured first.
     let config = format!(
-        "silent\nshow-error\nfail\nmax-time = 15\nurl = \"{URL}\"\nheader = \"Authorization: Bearer {key}\"\n"
+        "silent\nshow-error\nfail\nmax-time = 15\nproto = \"=https\"\nmax-redirs = 0\nurl = \"{URL}\"\nheader = \"Authorization: Bearer {key}\"\n"
     );
     Ok(ProbeSpec {
         program: PathBuf::from("/usr/bin/curl"),
-        args: vec![OsString::from("-K"), OsString::from("-")],
+        args: vec![
+            OsString::from("-q"),
+            OsString::from("-K"),
+            OsString::from("-"),
+        ],
         env: vec![(OsString::from("HOME"), env.home.as_os_str().to_os_string())],
         work_dir: env.work_dir.clone(),
         input: ProbeInput::Bytes(config.into_bytes()),
@@ -198,8 +208,18 @@ mod tests {
         assert_eq!(cents_from_text(" 3.01 "), Some(301));
         assert_eq!(cents_from_text("abc"), None);
         assert_eq!(cents_from_text("3.0x"), None);
-        assert_eq!(cents_from_text(""), None);
         assert_eq!(cents_from_text("3."), Some(300));
+    }
+
+    #[test]
+    fn text_without_a_digit_is_not_a_number() {
+        assert_eq!(cents_from_text(""), None);
+        assert_eq!(cents_from_text("-"), None);
+        assert_eq!(cents_from_text("-."), None);
+        assert_eq!(cents_from_text("."), None);
+        // A negative amount with a digit is a real (spent through) balance.
+        assert_eq!(cents_from_text("-.5"), Some(0));
+        assert_eq!(cents_from_text("-3"), Some(0));
     }
 
     #[test]
@@ -239,7 +259,14 @@ mod tests {
         write_auth(&home, "sk-test-123");
         let probe = spec(&home, &env(&home)).unwrap();
         assert_eq!(probe.program, PathBuf::from("/usr/bin/curl"));
-        assert_eq!(probe.args, vec![OsString::from("-K"), OsString::from("-")]);
+        assert_eq!(
+            probe.args,
+            vec![
+                OsString::from("-q"),
+                OsString::from("-K"),
+                OsString::from("-")
+            ]
+        );
         for (_, value) in &probe.env {
             assert!(!value.to_string_lossy().contains("sk-test-123"));
         }
@@ -254,6 +281,14 @@ mod tests {
         assert!(config.contains(URL));
         assert!(config.contains("fail"), "HTTP errors must fail");
         assert!(config.contains("max-time"), "curl needs a timeout");
+        assert!(
+            config.contains("proto = \"=https\""),
+            "the transfer must be https"
+        );
+        assert!(
+            config.contains("max-redirs = 0"),
+            "no redirect may carry the key"
+        );
         assert!(config.contains("header = \"Authorization: Bearer sk-test-123\""));
         let _ = std::fs::remove_dir_all(&home);
     }
