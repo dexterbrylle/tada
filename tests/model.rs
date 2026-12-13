@@ -148,7 +148,7 @@ fn accessibility_label_special_states() {
         accessibility_label(&[row(Vendor::Codex, Quota::NoPlanLimits, NOW)], at(NOW)),
         "Codex API key, no plan limits"
     );
-    assert_eq!(accessibility_label(&[], at(NOW)), "AI Quota: No supported tools found");
+    assert_eq!(accessibility_label(&[], at(NOW)), "Tada: No supported tools found");
 }
 
 #[test]
