@@ -167,6 +167,55 @@ define_class!(
     }
 );
 
+#[derive(Default)]
+enum RefreshState {
+    #[default]
+    Idle,
+    Running(Trigger),
+    ManualPending,
+    Quitting,
+}
+
+impl RefreshState {
+    fn running(&self) -> bool {
+        matches!(self, Self::Running(_) | Self::ManualPending)
+    }
+
+    fn request(&mut self, trigger: Trigger, finished: Option<SystemTime>, now: SystemTime) -> bool {
+        match self {
+            Self::Idle
+                if refresh::should_refresh(trigger_for_check(&trigger), false, finished, now) =>
+            {
+                *self = Self::Running(trigger);
+                true
+            }
+            Self::Running(Trigger::MenuOpened | Trigger::Timer | Trigger::Wake)
+                if matches!(trigger, Trigger::Manual) =>
+            {
+                *self = Self::ManualPending;
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn done(&mut self) -> Option<Trigger> {
+        let pending = matches!(self, Self::ManualPending);
+        if self.running() {
+            *self = Self::Idle;
+        }
+        pending.then_some(Trigger::Manual)
+    }
+
+    fn quit(&mut self) -> bool {
+        if matches!(self, Self::Quitting) {
+            return false;
+        }
+        *self = Self::Quitting;
+        true
+    }
+}
+
 struct State {
     cancellation: Arc<Cancellation>,
     menu: Retained<NSMenu>,
@@ -182,20 +231,18 @@ struct State {
     slots: Vec<Slot>,
     accessibility_label: String,
     finished: Option<SystemTime>,
-    running: bool,
+    refresh: RefreshState,
     probing: Option<Vendor>,
     spinner_timer: Option<Retained<NSTimer>>,
     open: bool,
-    quitting: bool,
     wake_timer: Option<Retained<NSTimer>>,
 }
 
 impl State {
     fn quit(&mut self, mtm: MainThreadMarker) {
-        if self.quitting {
+        if !self.refresh.quit() {
             return;
         }
-        self.quitting = true;
         self.cancellation.request();
         self.open = false;
         self.sync_spinner();
@@ -206,23 +253,30 @@ impl State {
     }
 
     fn trigger(&mut self, trigger: Trigger) {
-        if !self.quitting
-            && !self.cancellation.requested()
-            && refresh::should_refresh(
-                trigger_for_check(&trigger),
-                self.running,
-                self.finished,
-                SystemTime::now(),
-            )
-            && self.requests.send(trigger).is_ok()
-        {
-            self.running = true;
+        if self.start_refresh(trigger) {
             self.update_refresh_item();
         }
     }
 
+    fn start_refresh(&mut self, trigger: Trigger) -> bool {
+        if self.cancellation.requested()
+            || !self.refresh.request(
+                trigger_for_check(&trigger),
+                self.finished,
+                SystemTime::now(),
+            )
+        {
+            return false;
+        }
+        if self.requests.send(trigger).is_err() {
+            self.refresh = RefreshState::Idle;
+            return false;
+        }
+        true
+    }
+
     fn update_refresh_item(&self) {
-        let title = menu::refresh_title(self.running, self.finished);
+        let title = menu::refresh_title(self.refresh.running(), self.finished);
         self.refresh_item.setTitle(&title.string());
         self.refresh_item.setAttributedTitle(Some(&title));
     }
@@ -278,8 +332,10 @@ impl State {
                     continue;
                 }
                 Event::Done(time) => {
-                    self.running = false;
                     self.finished = Some(time);
+                    if let Some(trigger) = self.refresh.done() {
+                        self.start_refresh(trigger);
+                    }
                     self.update_refresh_item();
                     continue;
                 }
@@ -585,11 +641,10 @@ pub fn run() {
             slots: Vec::new(),
             accessibility_label: String::new(),
             finished: None,
-            running: false,
+            refresh: RefreshState::default(),
             probing: None,
             spinner_timer: None,
             open: false,
-            quitting: false,
             wake_timer: None,
         });
     });
@@ -634,5 +689,61 @@ pub fn run() {
         if let Some(timer) = state.wake_timer {
             timer.invalidate();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: SystemTime = SystemTime::UNIX_EPOCH;
+
+    #[test]
+    fn manual_requests_coalesce_behind_an_automatic_refresh() {
+        for automatic in [Trigger::MenuOpened, Trigger::Timer, Trigger::Wake] {
+            let mut refresh = RefreshState::default();
+            assert!(refresh.request(automatic, None, NOW));
+            assert!(!refresh.request(Trigger::Manual, None, NOW));
+            assert!(!refresh.request(Trigger::Manual, None, NOW));
+            assert!(refresh.running());
+
+            let Some(next @ Trigger::Manual) = refresh.done() else {
+                panic!("expected a manual follow-up");
+            };
+            assert!(refresh.request(next, Some(NOW), NOW));
+            assert!(refresh.running());
+            assert!(refresh.done().is_none());
+            assert!(!refresh.running());
+        }
+    }
+
+    #[test]
+    fn launch_and_manual_refreshes_absorb_manual_requests() {
+        for trigger in [Trigger::Launch, Trigger::Manual] {
+            let mut refresh = RefreshState::default();
+            assert!(refresh.request(trigger, None, NOW));
+            assert!(!refresh.request(Trigger::Manual, None, NOW));
+            assert!(refresh.done().is_none());
+        }
+    }
+
+    #[test]
+    fn automatic_requests_do_not_queue_or_bypass_freshness() {
+        let mut refresh = RefreshState::default();
+        assert!(!refresh.request(Trigger::MenuOpened, Some(NOW), NOW));
+        assert!(refresh.request(Trigger::MenuOpened, None, NOW));
+        assert!(!refresh.request(Trigger::Timer, None, NOW));
+        assert!(refresh.done().is_none());
+    }
+
+    #[test]
+    fn quit_discards_pending_manual_and_blocks_new_refreshes() {
+        let mut refresh = RefreshState::default();
+        assert!(refresh.request(Trigger::MenuOpened, None, NOW));
+        assert!(!refresh.request(Trigger::Manual, None, NOW));
+        assert!(refresh.quit());
+        assert!(refresh.done().is_none());
+        assert!(!refresh.request(Trigger::Manual, None, NOW));
+        assert!(!refresh.request(Trigger::Timer, None, NOW));
     }
 }
