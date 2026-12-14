@@ -4,6 +4,8 @@
 
 A small menu bar app that shows how much quota your AI coding tools have left.
 
+<img src="docs/menubar.png" width="44" alt="The Tada menu bar icon: three emptying bars and a low-balance ring">
+
 <img src="docs/menu.png" width="336" alt="The Tada menu: a gauge for each tool, then every limit with its reset time">
 
 The menu bar shows one mark per tool, and answers one question: can I use this one now? A plan is a
@@ -19,9 +21,9 @@ settings window and no account.
 
 | Tool | Shows | Read from |
 | --- | --- | --- |
-| Claude | 5-hour and weekly limits | `claude` |
-| Codex | 5-hour and weekly limits | `codex` |
-| Antigravity | 5-hour and weekly limits, per model group | `agy` |
+| Claude | 5-hour and weekly limits | `claude` (Claude Code) |
+| Codex | 5-hour and weekly limits | `codex` (Codex CLI) |
+| Antigravity | 5-hour and weekly limits, per model group | `agy` (Antigravity CLI) |
 | DeepSeek | prepaid balance | API key saved in [Pi](https://pi.dev) |
 | Moonshot | prepaid balance | API key saved in Pi |
 
@@ -47,7 +49,7 @@ Tada sends nothing to anyone else. It has no analytics.
 
 ## Install
 
-There is no download yet, so build it. You need an Apple silicon Mac with macOS 14 or later, the
+There is no download yet, so build it. You need macOS 14 or later (tested on Apple silicon), the
 Xcode command line tools and [Rust](https://rustup.rs).
 
 ```sh
@@ -59,8 +61,8 @@ make install
 This puts `Tada.app` in `/Applications`. Open it, and turn on **Open at login** in its menu if you
 want it there every day. To update, pull and run `make install` again.
 
-To install somewhere else, put `TADA_INSTALL_DIR=/some/folder` in a file called `local.env`, which
-git ignores.
+To install somewhere else, run `TADA_INSTALL_DIR=/some/folder make install`, or put
+`TADA_INSTALL_DIR=/some/folder` in a git-ignored `local.env` file to keep it across updates.
 
 To uninstall, turn off Open at login, quit Tada and move it to the Trash. It keeps one small folder,
 `~/Library/Application Support/Tada`.
@@ -83,12 +85,23 @@ To uninstall, turn off Open at login, quit Tada and move it to the Trash. It kee
 
 This reads everything once and prints it as text. The exit code is 0 if at least one tool was read.
 
+```text
+Claude
+  5-hour   12% left  1h 20m
+  Week     41% left  Sat 19 Dec
+Codex
+  5-hour   63% left  3h 05m
+  Week     8% left  Sun 20 Dec
+DeepSeek
+  $0.62 left
+```
+
 ## Development
 
 ```sh
 make             # build dist/Tada.app
 make test        # tests and clippy
-make screenshot  # redraw docs/menu.png
+make screenshot  # redraw the README screenshots
 make icon        # rebuild assets/Tada.icns from the SVG
 ```
 
@@ -107,7 +120,8 @@ make icon        # rebuild assets/Tada.icns from the SVG
 To add a tool, start from its real output: save a cleaned copy in `tests/fixtures/`, then write the
 parser against it. A tool is only added when reading it costs nothing and needs no login token.
 OpenCode, OMP and Kimi already have a colour and a place in the menu, but no one has captured a
-working reply from them yet.
+working reply from them yet. If you use one of them, open an issue or pull request with a cleaned
+capture.
 
 ## License
 

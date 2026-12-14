@@ -19,11 +19,12 @@ test:
 icon:
 	sh scripts/make-icon.sh
 
-# Redraws the menu in the README from made-up numbers.
+# Redraws the README screenshots from made-up numbers.
 screenshot:
 	rm -rf target/render
 	cargo run --locked --example render -- target/render
-	cp target/render/today-dark-menu.png docs/menu.png
+	cp target/render/low-dark-icon.png docs/menubar.png
+	cp target/render/low-dark-menu.png docs/menu.png
 
 clean:
 	cargo clean
