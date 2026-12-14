@@ -108,6 +108,27 @@ impl Cancellation {
     }
 }
 
+fn target_dirs(program: &Path) -> Option<Vec<PathBuf>> {
+    // Validate the whole chain before adding any directories.
+    let canonical = std::fs::canonicalize(program).ok()?;
+    let mut current = program.to_path_buf();
+    let mut dirs = Vec::new();
+    for _ in 0..64 {
+        match std::fs::read_link(&current) {
+            Ok(target) => {
+                current = current.parent()?.join(target);
+                dirs.push(current.parent()?.canonicalize().ok()?);
+            }
+            Err(error) if error.kind() == ErrorKind::InvalidInput => {
+                dirs.push(canonical.parent()?.to_path_buf());
+                return Some(dirs);
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 fn base_env(home: &OsStr, program: &Path) -> Vec<(OsString, OsString)> {
     let home_path = PathBuf::from(home);
     let user = std::env::var_os("USER")
@@ -130,14 +151,12 @@ fn base_env(home: &OsStr, program: &Path) -> Vec<(OsString, OsString)> {
     ] {
         dirs.push(PathBuf::from(dir));
     }
-    if let Ok(target) = std::fs::canonicalize(program) {
-        if let Some(parent) = target.parent() {
-            if !dirs
-                .iter()
-                .any(|dir| std::fs::canonicalize(dir).is_ok_and(|dir| dir == parent))
-            {
-                dirs.push(parent.to_path_buf());
-            }
+    for parent in target_dirs(program).into_iter().flatten() {
+        if !dirs
+            .iter()
+            .any(|dir| std::fs::canonicalize(dir).is_ok_and(|dir| dir == parent))
+        {
+            dirs.push(parent);
         }
     }
     let path = dirs
@@ -480,6 +499,66 @@ mod tests {
             runtime_bin.canonicalize().unwrap().display()
         );
         assert_eq!(run(&spec).unwrap(), expected.as_bytes());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_chain_of_links_finds_a_helper_beside_a_middle_link() {
+        let home = temp_dir("symlink-chain");
+        let bin = home.join("bin");
+        let version_bin = home.join(".nvm/versions/node/v22.x/bin");
+        let package_bin = version_bin.join("../lib/node_modules/tool/bin");
+        for dir in [&bin, &version_bin, &package_bin] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let script = package_bin.join("tool.js");
+        let helper = version_bin.join("fake-runtime");
+        std::fs::write(&script, "#!/usr/bin/env fake-runtime\n").unwrap();
+        std::fs::write(&helper, "#!/bin/sh\nprintf 'runtime ran\\n%s' \"$PATH\"\n").unwrap();
+        for program in [&script, &helper] {
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        symlink(
+            "../lib/node_modules/tool/bin/tool.js",
+            version_bin.join("tool"),
+        )
+        .unwrap();
+        let wrapper = bin.join("tool");
+        symlink(version_bin.join("tool"), &wrapper).unwrap();
+
+        let spec = make_spec(wrapper.to_str().unwrap(), &[], ProbeInput::Null, &home);
+        let expected = format!(
+            "runtime ran\n{}:{}:{}",
+            original_path(&home, &bin),
+            version_bin.canonicalize().unwrap().display(),
+            package_bin.canonicalize().unwrap().display()
+        );
+        assert_eq!(run(&spec).unwrap(), expected.as_bytes());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn broken_and_cyclic_chains_keep_the_exact_path() {
+        let home = temp_dir("invalid-symlink-chain");
+        let bin = home.join("bin");
+        let middle = home.join("middle");
+        for dir in [&bin, &middle] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        symlink(middle.join("broken"), bin.join("broken")).unwrap();
+        symlink("missing", middle.join("broken")).unwrap();
+        symlink(middle.join("cycle"), bin.join("cycle")).unwrap();
+        symlink("../bin/cycle", middle.join("cycle")).unwrap();
+
+        let expected = original_path(&home, &bin);
+        for name in ["broken", "cycle"] {
+            let (_, path) = base_env(home.as_os_str(), &bin.join(name))
+                .into_iter()
+                .find(|(key, _)| key == "PATH")
+                .unwrap();
+            assert_eq!(path, expected.as_str());
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 
