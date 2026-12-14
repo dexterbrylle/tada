@@ -10,6 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ai_quota::model::*;
 use objc2_foundation::{NSDate, NSTimeZone};
 
+pub mod shot;
+
 /// A fresh folder under the temporary directory, removed on drop.
 pub struct TempHome(PathBuf);
 

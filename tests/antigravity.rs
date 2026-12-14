@@ -17,7 +17,7 @@ fn split(q: Result<Quota, ProbeError>) -> Vec<Pool> {
         Ok(Quota::Pools {
             pools,
             reset_credit: None,
-            ..
+            extra_credits: None,
         }) => pools,
         other => panic!("expected pools, got {other:?}"),
     }

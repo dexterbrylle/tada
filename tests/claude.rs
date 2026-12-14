@@ -51,7 +51,7 @@ fn windows(q: Result<Quota, ProbeError>) -> Vec<Window> {
         Ok(Quota::Pools {
             pools,
             reset_credit: None,
-            ..
+            extra_credits: None,
         }) => {
             pools.into_iter().flat_map(|p| p.windows).collect()
         }
