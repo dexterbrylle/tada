@@ -36,12 +36,50 @@ fn find_program(search: &[PathBuf], name: &str) -> Option<PathBuf> {
 
 /// Pi stores its credentials in `~/.pi/agent/auth.json`. Only the existence of
 /// the provider's object matters here; the probe reads its key.
-fn pi_has_provider(home: &Path, provider: &str) -> bool {
-    let Ok(bytes) = std::fs::read(home.join(".pi/agent/auth.json")) else {
-        return false;
-    };
-    balance::pi_entry(&bytes, provider)
-        .is_ok_and(|entry| entry.is_some_and(|entry| entry.is_object))
+///
+/// `None` when the file cannot be read or parsed, as while Pi is rewriting it.
+fn pi_has_provider(home: &Path, provider: &str) -> Option<bool> {
+    match std::fs::read(home.join(".pi/agent/auth.json")) {
+        Ok(bytes) => balance::pi_entry(&bytes, provider)
+            .ok()
+            .map(|entry| entry.is_some_and(|entry| entry.is_object)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+const PI_VENDORS: [(Vendor, &str); 2] = [
+    (Vendor::DeepSeek, "deepseek"),
+    (Vendor::Moonshot, "moonshotai"),
+];
+
+/// Brings the vendors that live in Pi's auth file up to date and leaves the
+/// rest alone. It costs one small file, where looking for a CLI can mean asking
+/// the login shell. Returns whether the list changed.
+pub fn recheck_pi(home: &Path, installed: &mut Vec<Installed>) -> bool {
+    let mut changed = false;
+    for (vendor, provider) in PI_VENDORS {
+        let listed = installed.iter().any(|item| item.vendor == vendor);
+        let Some(present) = pi_has_provider(home, provider) else {
+            continue;
+        };
+        if present == listed {
+            continue;
+        }
+        changed = true;
+        if present {
+            installed.push(Installed {
+                vendor,
+                program: None,
+            });
+        } else {
+            installed.retain(|item| item.vendor != vendor);
+        }
+    }
+    if changed {
+        installed.sort_by_key(|item| Vendor::ALL.iter().position(|v| *v == item.vendor));
+    }
+    changed
 }
 
 pub fn detect(
@@ -56,20 +94,8 @@ pub fn detect(
             Vendor::Claude => ("claude", home.join(".claude")),
             Vendor::Codex => ("codex", home.join(".codex/auth.json")),
             Vendor::Antigravity => ("agy", home.join(".gemini/antigravity-cli")),
-            Vendor::DeepSeek | Vendor::Moonshot => {
-                let provider = if vendor == Vendor::DeepSeek {
-                    "deepseek"
-                } else {
-                    "moonshotai"
-                };
-                if pi_has_provider(home, provider) {
-                    installed.push(Installed {
-                        vendor,
-                        program: None,
-                    });
-                }
-                continue;
-            }
+            // Found in Pi's auth file, below.
+            Vendor::DeepSeek | Vendor::Moonshot => continue,
             // Not probed on this machine: they exist in the model only.
             Vendor::OpenCode | Vendor::Omp | Vendor::Kimi => continue,
         };
@@ -89,6 +115,7 @@ pub fn detect(
             });
         }
     }
+    recheck_pi(home, &mut installed);
     installed
 }
 

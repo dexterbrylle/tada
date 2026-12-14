@@ -99,6 +99,13 @@ impl Refresher {
                 installed.iter().map(|item| item.vendor).collect(),
             ));
             self.detected = Some(installed);
+        } else if let Some(installed) = &mut self.detected {
+            // A key added to or removed from Pi shows at the next refresh of any kind.
+            if detect::recheck_pi(&self.home, installed) {
+                emit(Event::Detected(
+                    installed.iter().map(|item| item.vendor).collect(),
+                ));
+            }
         }
 
         let env = ProbeEnv {

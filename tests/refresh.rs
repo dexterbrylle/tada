@@ -272,6 +272,43 @@ fn removed_cli_goes_at_the_next_manual_refresh() {
 }
 
 #[test]
+fn pi_keys_are_checked_again_at_every_refresh() {
+    // A command key is refused before anything runs, so no test calls a server.
+    const DEEPSEEK: &str = r#""deepseek":{"key":"!x"}"#;
+    const MOONSHOT: &str = r#""moonshotai":{"key":"!x"}"#;
+    const AUTH: &str = ".pi/agent/auth.json";
+    let f = Fakes::new("pi-keys");
+    f.claude("");
+    f.h.file(AUTH, format!("{{{DEEPSEEK},{MOONSHOT}}}"));
+    let mut r = f.refresher();
+    let mut rows = Vec::new();
+    let all = [Vendor::Claude, Vendor::DeepSeek, Vendor::Moonshot];
+    refresh(&mut r, Trigger::Launch, &mut rows);
+    assert_eq!(vendors(&rows), all);
+
+    // A key removed with `pi auth logout` takes its vendor with it.
+    f.h.file(AUTH, format!("{{{DEEPSEEK}}}"));
+    let events = refresh(&mut r, Trigger::MenuOpened, &mut rows);
+    assert_eq!(vendors(&rows), all[..2]);
+    assert!(!events.iter().any(|e| matches!(e, Event::Started(Vendor::Moonshot))));
+    assert!(rows[0].last_good.is_some());
+
+    // A new key shows up by itself, in the vendor order.
+    f.h.file(AUTH, format!("{{{MOONSHOT},{DEEPSEEK}}}"));
+    refresh(&mut r, Trigger::Timer, &mut rows);
+    assert_eq!(vendors(&rows), all);
+
+    // A half-written file says nothing about the keys.
+    f.h.file(AUTH, "{");
+    refresh(&mut r, Trigger::Timer, &mut rows);
+    assert_eq!(vendors(&rows), all);
+
+    fs::remove_file(f.h.path().join(AUTH)).unwrap();
+    refresh(&mut r, Trigger::Wake, &mut rows);
+    assert_eq!(vendors(&rows), [Vendor::Claude]);
+}
+
+#[test]
 fn the_first_refresh_detects_whatever_the_trigger() {
     let f = Fakes::new("first");
     f.claude("");
