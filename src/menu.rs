@@ -682,11 +682,7 @@ impl Graphic {
                         );
                     }
                     Slot::Dot => {
-                        let [(_, color)] = palette::fill_stops(vendor, Meter::Gauge, dark)[..]
-                        else {
-                            unreachable!("the prepaid vendor has a solid fill");
-                        };
-                        srgb(color, ORB_ALPHA * alpha).setFill();
+                        srgb(palette::accent(vendor, dark), ORB_ALPHA * alpha).setFill();
                         NSBezierPath::bezierPathWithOvalInRect(from_top(
                             rect(center - 7.5, 22.5, 15.0, 15.0),
                             height,
@@ -783,6 +779,17 @@ impl Content {
     }
 }
 
+/// The ink a gauge slot gives its number: a stale or empty gauge is tertiary,
+/// an orb primary, a ring red, and a bar red when low.
+fn slot_ink(slot: Slot) -> Ink {
+    match slot {
+        Slot::Stub | Slot::Bar(0) => Ink::Tertiary,
+        Slot::Bar(pct) => Ink::quota(pct),
+        Slot::Dot => Ink::Primary,
+        Slot::Ring => Ink::Red,
+    }
+}
+
 fn gauge(row: &Row, now: SystemTime, slot: Slot, width: f64, height: f64) -> Content {
     let mut content = Content {
         height,
@@ -794,45 +801,34 @@ fn gauge(row: &Row, now: SystemTime, slot: Slot, width: f64, height: f64) -> Con
         Some(Quota::Credits(c)) if c.limit_cents.is_some() => {
             let used_up = c.remaining_cents == 0;
             let low = model::is_low_credits(c) && !used_up;
-            if used_up {
-                ("Used up".into(), Ink::Tertiary, false)
+            let value = if used_up {
+                "Used up".into()
             } else {
-                let ink = if low { Ink::Red } else { Ink::Primary };
-                (model::money_text(c.remaining_cents, c.currency), ink, low)
-            }
-        }
-        Some(Quota::Credits(c)) => {
-            let ink = if model::is_low_credits(c) {
-                Ink::Red
-            } else {
-                Ink::Primary
+                model::money_text(c.remaining_cents, c.currency)
             };
-            (model::money_text(c.remaining_cents, c.currency), ink, false)
+            // A low capped credit is red even above 14%, but a stale one is not.
+            let ink = match slot {
+                Slot::Stub => Ink::Tertiary,
+                _ if low => Ink::Red,
+                _ => slot_ink(slot),
+            };
+            (value, ink, low)
         }
+        Some(Quota::Credits(c)) => (
+            model::money_text(c.remaining_cents, c.currency),
+            slot_ink(slot),
+            false,
+        ),
         Some(quota) => {
             let value =
                 model::vendor_value(quota).map_or_else(|| "–".into(), |pct| format!("{pct}%"));
-            let ink = match slot {
-                Slot::Stub | Slot::Bar(0) => Ink::Tertiary,
-                Slot::Bar(pct) => Ink::quota(pct),
-                Slot::Dot => Ink::Primary,
-                Slot::Ring => Ink::Red,
-            };
             (
                 value,
-                ink,
+                slot_ink(slot),
                 matches!(slot, Slot::Bar(pct) if model::is_low_pct(pct)),
             )
         }
-        None => {
-            let ink = match slot {
-                Slot::Stub | Slot::Bar(0) => Ink::Tertiary,
-                Slot::Bar(pct) => Ink::quota(pct),
-                Slot::Dot => Ink::Primary,
-                Slot::Ring => Ink::Red,
-            };
-            ("–".into(), ink, false)
-        }
+        None => ("–".into(), slot_ink(slot), false),
     };
     let alpha = if row.error.is_some() {
         FAILED_ALPHA
@@ -1033,6 +1029,9 @@ fn credit_row(content: &mut Content, row: &Row, credits: &model::Credits, top: f
         ", {remaining} of {} left",
         limit.as_deref().unwrap_or_default()
     ));
+    if !credits.available {
+        content.accessibility.push_str(", unavailable");
+    }
 }
 
 fn vendor_content(row: &Row, now: SystemTime, spinning: bool) -> Content {
@@ -1162,6 +1161,9 @@ fn vendor_content(row: &Row, now: SystemTime, spinning: bool) -> Content {
                 NSTextAlignment::Right,
             );
             content.accessibility.push_str(&format!(", {value}"));
+            if !c.available {
+                content.accessibility.push_str(", unavailable");
+            }
         }
         Some(Quota::NoPlanLimits) => {
             let value = "API key, no plan limits";
@@ -2335,6 +2337,92 @@ mod tests {
             .graphics
             .iter()
             .any(|graphic| matches!(graphic, Graphic::Gauge { red: true, .. })));
+    }
+
+    #[test]
+    fn menu_a_stale_credit_number_is_tertiary_even_when_it_is_low() {
+        let low_capped = model::Credits {
+            remaining_cents: 50,
+            limit_cents: Some(300),
+            currency: model::Currency::Usd,
+            available: true,
+            resets: Reset::Unknown,
+            kind: model::CreditKind::UsageCredits,
+        };
+        for stale in [
+            row(Vendor::DeepSeek, balance()),
+            row(Vendor::OpenCode, Quota::Credits(low_capped)),
+        ] {
+            let content = gauge(&stale, UNIX_EPOCH, Slot::Stub, 78.0, 112.0);
+            let number = content.text.first().expect("the number");
+            assert!(number.style.ink == Ink::Tertiary, "{}", number.value);
+        }
+    }
+
+    #[test]
+    fn menu_an_uncapped_credit_on_a_gradient_vendor_draws_the_solid_orb() {
+        autoreleasepool(|_| {
+            let rows = [row(Vendor::Antigravity, balance())];
+            for dark in [false, true] {
+                let image = preview(&rows, UNIX_EPOCH, &Preview::default());
+                let pixel = raster(&image, dark)
+                    .colorAtX_y(168, 30)
+                    .unwrap()
+                    .colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+                    .unwrap();
+                let palette::Rgb(red, green, blue) = palette::accent(Vendor::Antigravity, dark);
+                for (got, want) in [
+                    (pixel.redComponent(), red),
+                    (pixel.greenComponent(), green),
+                    (pixel.blueComponent(), blue),
+                ] {
+                    assert!(
+                        (got * 255.0 - f64::from(want)).abs() <= 3.0,
+                        "{dark}: {got} against {want}"
+                    );
+                }
+                assert!((pixel.alphaComponent() - ORB_ALPHA).abs() < 0.01);
+            }
+        });
+    }
+
+    #[test]
+    fn menu_a_credit_detail_row_says_unavailable() {
+        let capped = model::Credits {
+            remaining_cents: 3150,
+            limit_cents: Some(5000),
+            currency: model::Currency::Usd,
+            available: false,
+            resets: Reset::Unknown,
+            kind: model::CreditKind::UsageCredits,
+        };
+        let content = vendor_content(
+            &row(Vendor::OpenCode, Quota::Credits(capped)),
+            UNIX_EPOCH,
+            false,
+        );
+        assert!(
+            content.accessibility.ends_with(", unavailable"),
+            "{}",
+            content.accessibility
+        );
+        let uncapped = model::Credits::prepaid_usd(301, false);
+        let content = vendor_content(
+            &row(Vendor::DeepSeek, Quota::Credits(uncapped)),
+            UNIX_EPOCH,
+            false,
+        );
+        assert!(
+            content.accessibility.ends_with(", unavailable"),
+            "{}",
+            content.accessibility
+        );
+        let content = vendor_content(&row(Vendor::DeepSeek, balance()), UNIX_EPOCH, false);
+        assert!(
+            !content.accessibility.contains("unavailable"),
+            "{}",
+            content.accessibility
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::model::Vendor;
 use crate::probe::{ProbeInput, ProbeSpec, TIMEOUT};
+use crate::vendors::balance;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Installed {
@@ -34,19 +35,13 @@ fn find_program(search: &[PathBuf], name: &str) -> Option<PathBuf> {
 }
 
 /// Pi stores its credentials in `~/.pi/agent/auth.json`. Only the existence of
-/// the provider's object matters here; the file is parsed again by the probe.
+/// the provider's object matters here; the probe reads its key.
 fn pi_has_provider(home: &Path, provider: &str) -> bool {
-    let bytes = std::fs::read(home.join(".pi/agent/auth.json"));
-    let Ok(bytes) = bytes else {
+    let Ok(bytes) = std::fs::read(home.join(".pi/agent/auth.json")) else {
         return false;
     };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return false;
-    };
-    value
-        .get(provider)
-        .map(serde_json::Value::is_object)
-        .unwrap_or(false)
+    balance::pi_entry(&bytes, provider)
+        .is_ok_and(|entry| entry.is_some_and(|entry| entry.is_object))
 }
 
 pub fn detect(
@@ -510,6 +505,25 @@ mod tests {
         std::fs::write(
             home.join(".pi/agent/auth.json"),
             br#"{"openai-codex":{"access":"x"},"moonshotai":{"key":"sk-test"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect(&home, &[], &no_shell),
+            vec![Installed {
+                vendor: Vendor::Moonshot,
+                program: None,
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_pi_entry_counts_even_when_it_holds_an_oauth_login() {
+        let home = temp_home("oauth");
+        std::fs::create_dir_all(home.join(".pi/agent")).unwrap();
+        std::fs::write(
+            home.join(".pi/agent/auth.json"),
+            br#"{"openai-codex":{"type":"oauth","access":"x"},"moonshotai":{"type":"oauth","refresh":"y"}}"#,
         )
         .unwrap();
         assert_eq!(

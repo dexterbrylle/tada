@@ -1,5 +1,5 @@
 pub mod antigravity;
-mod balance;
+pub(crate) mod balance;
 pub mod claude;
 pub mod codex;
 pub mod deepseek;
