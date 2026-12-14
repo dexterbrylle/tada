@@ -1,72 +1,117 @@
+<img src="assets/tada-icon.svg" width="80" alt="Tada icon">
+
 # Tada
 
-A macOS menu bar app, written in Rust, that shows how much quota is left for each AI coding
-tool installed on this Mac: one small mark per tool, in the order Claude, Codex, Antigravity,
-DeepSeek, Moonshot. A plan is a bar, a prepaid balance is a dot. With five or more tools the icon
-shows up to three bars and one summary mark, and the menu wraps its gauges onto a second row.
+A small menu bar app that shows how much quota your AI coding tools have left.
 
-For Claude, Codex and Antigravity it runs the tool's own command line program and reads its
-output. It never reads, stores or sends their tokens, and it never calls their servers itself.
-DeepSeek and Moonshot have no such program, so it asks their balance pages with `curl`. The only
-secrets it handles are the two API keys for that, from `~/.pi/agent/auth.json`: the DeepSeek
-key, which goes only to `api.deepseek.com`, and the Moonshot key, which goes only to
-`api.moonshot.ai`.
+<img src="docs/menu.png" width="336" alt="The Tada menu: a gauge for each tool, then every limit with its reset time">
 
-The data model and the menu also know OpenCode, OMP and Kimi, but Tada does not look for them yet:
-no working reply from any of the three has been captured.
+The menu bar shows one mark per tool, and answers one question: can I use this one now? A plan is a
+bar that empties as you use it. A prepaid balance is a dot, which turns into a ring below $1. With
+five or more tools you get up to three bars and one mark that sums up the rest.
 
-## Build
+Click for a gauge per tool. Click a gauge, or "Show details", for every limit and when it resets.
+Numbers turn red at 14% left. A limit that is used up says so in grey, since there is nothing to do
+but wait.
 
-```sh
-sh scripts/build-app.sh
-```
+It does one thing and stays small: a 0.6 MB native binary written in Rust, with no web view, no
+settings window and no account.
 
-That builds the release binary and leaves `dist/Tada.app`, ad-hoc signed, with `assets/Tada.icns`
-as its icon. The script finds
-`cargo` on `PATH` or in `/Volumes/Codex/rust/cargo/bin`, and sets `MACOSX_DEPLOYMENT_TARGET`
-to 14.0. Apple silicon, macOS 14 or later.
+| Tool | Shows | Read from |
+| --- | --- | --- |
+| Claude | 5-hour and weekly limits | `claude` |
+| Codex | 5-hour and weekly limits | `codex` |
+| Antigravity | 5-hour and weekly limits, per model group | `agy` |
+| DeepSeek | prepaid balance | API key saved in [Pi](https://pi.dev) |
+| Moonshot | prepaid balance | API key saved in Pi |
+
+Tada finds the tools you have by itself. There is nothing to set up.
+
+## It never touches your logins
+
+Tada does not read, store or send the tokens of Claude, Codex or Antigravity, and never calls their
+servers. It runs the command line program you already have and reads what it prints, so the program
+does its own signing in. None of these reads uses model tokens. If a Claude read ever reports a cost,
+Tada stops reading Claude until you restart it.
+
+It reads one other value itself: the time of Claude's last real update, from `~/.claude.json`, so it can
+tell a repeated old number from a current one.
+
+DeepSeek and Moonshot have no such program, so for those two Tada uses the API key that Pi keeps in
+`~/.pi/agent/auth.json`. Each key goes only to its own vendor, `api.deepseek.com` or
+`api.moonshot.ai`, over HTTPS with redirects off. It is handed to `curl` on stdin, so it never shows
+in the process list. Other logins in that file are skipped. A key that Pi gets by running a command
+is not supported, and the menu says so.
+
+Tada sends nothing to anyone else. It has no analytics.
 
 ## Install
 
-```sh
-sh scripts/build-app.sh --install
-```
-
-That quits a running copy and copies the bundle to `/Volumes/Codex/Applications`.
-
-## `--print`
+There is no download yet, so build it. You need an Apple silicon Mac with macOS 14 or later, the
+Xcode command line tools and [Rust](https://rustup.rs).
 
 ```sh
-./target/release/tada --print
+git clone https://github.com/dexterbrylle/tada.git
+cd tada
+make install
 ```
 
-One refresh, printed as plain text: every vendor, window, percentage or balance, the reset
-time, and any error. Exit code 0 if at least one vendor was read, 1 otherwise. It is the
-quickest way to compare the app against each tool's own usage screen.
+This puts `Tada.app` in `/Applications`. Open it, and turn on **Open at login** in its menu if you
+want it there every day. To update, pull and run `make install` again.
 
-## Credentials
+To install somewhere else, put `TADA_INSTALL_DIR=/some/folder` in a file called `local.env`, which
+git ignores.
 
-The app never touches the `Claude Code-credentials` Keychain item, the tokens in
-`~/.codex/auth.json`, or any Antigravity token. It runs your own unmodified CLI, which still
-does its own authentication. A key stored by a command (a value starting with `!`) is not
-run; that vendor then shows "Key is stored by a command, not supported".
+To uninstall, turn off Open at login, quit Tada and move it to the Trash. It keeps one small folder,
+`~/Library/Application Support/Tada`.
 
-It also reads only the saved fetch time (`cachedUsageUtilization.fetchedAtMs`) from
-`~/.claude.json`, to tell a repeated old Claude reading from a current one.
+## Staying out of the way
 
-## Project layout
+- It refreshes every 15 minutes, when you open the menu if the numbers are over a minute old, and
+  after the Mac wakes. ⌘R refreshes right away.
+- It reads one tool at a time, and stops any read that hangs.
+- When a read fails, the last good numbers stay, dimmed, with the reason. Numbers over an hour old
+  turn grey.
+- It never guesses: output it does not recognise is a failed read, not a wrong number.
+- Idle, it uses no CPU and less than 20 MB of memory.
 
-| Path | Job |
-|---|---|
-| `src/model.rs` | the shared types, and the small rules (low, stale, rounding) |
-| `src/timefmt.rs` | date and time parsing and formatting, in the local zone |
-| `src/probe.rs` | run one child process with a timeout, an output cap and its own process group |
-| `src/detect.rs` | find installed vendors |
-| `src/refresh.rs` | the refresh triggers, the detection cache, and the row updates |
-| `src/vendors/` | the command and the parser for each vendor; `balance.rs` is the one `curl` call the API-key vendors share |
-| `src/icon.rs`, `src/menu.rs`, `src/app.rs` | the status item, the icon and the menu |
-| `src/print.rs` | `--print` |
-| `scripts/build-app.sh` | build, sign and install the bundle |
-| `scripts/make-icon.sh` | rebuild `assets/Tada.icns` from `assets/tada-icon.svg` |
+## Diagnostics
 
-Unit tests live beside the code: `cargo test --offline --lib`.
+```sh
+/Applications/Tada.app/Contents/MacOS/tada --print
+```
+
+This reads everything once and prints it as text. The exit code is 0 if at least one tool was read.
+
+## Development
+
+```sh
+make             # build dist/Tada.app
+make test        # tests and clippy
+make screenshot  # redraw docs/menu.png
+make icon        # rebuild assets/Tada.icns from the SVG
+```
+
+| Path | What it is |
+| --- | --- |
+| `src/model.rs` | The shared types, and the rules for low, stale and used up |
+| `src/vendors/` | The command and the parser for each tool. `balance.rs` is the one `curl` call that the API-key vendors share |
+| `src/detect.rs` | Finds the installed tools |
+| `src/probe.rs` | Runs one child process with a timeout, an output cap and its own process group |
+| `src/refresh.rs` | When to refresh, and how results update the rows |
+| `src/icon.rs`, `src/menu.rs`, `src/palette.rs` | Draws the icon and the menu |
+| `src/app.rs` | The status item, the timers and the menu actions |
+| `src/timefmt.rs`, `src/print.rs` | Dates and times, and `--print` |
+| `tests/fixtures/` | Real output from each tool, with personal details removed |
+
+To add a tool, start from its real output: save a cleaned copy in `tests/fixtures/`, then write the
+parser against it. A tool is only added when reading it costs nothing and needs no login token.
+OpenCode, OMP and Kimi already have a colour and a place in the menu, but no one has captured a
+working reply from them yet.
+
+## License
+
+[MIT](LICENSE)
+
+Tada is not affiliated with Anthropic, OpenAI, Google, DeepSeek or Moonshot AI. Their names belong to
+them.

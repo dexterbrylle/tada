@@ -20,26 +20,29 @@ for arg in "$@"; do
     esac
 done
 
-# The toolchain lives off the main drive.
-if [ -z "${CARGO_HOME:-}" ]; then
-    export CARGO_HOME=/Volumes/Codex/rust/cargo
-fi
-if [ -z "${RUSTUP_HOME:-}" ]; then
-    export RUSTUP_HOME=/Volumes/Codex/rust/rustup
+# Settings for this machine only, such as TADA_INSTALL_DIR or CARGO_HOME.
+# Git ignores the file.
+if [ -f local.env ]; then
+    set -a
+    # shellcheck disable=SC1091
+    . ./local.env
+    set +a
 fi
 
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
 cargo_bin=$(command -v cargo 2>/dev/null || true)
-if [ -z "$cargo_bin" ] && [ -x "$CARGO_HOME/bin/cargo" ]; then
-    cargo_bin=$CARGO_HOME/bin/cargo
+if [ -z "$cargo_bin" ] && [ -x "$cargo_home/bin/cargo" ]; then
+    cargo_bin=$cargo_home/bin/cargo
 fi
 if [ -z "$cargo_bin" ]; then
-    printf 'cargo was not found on PATH or in %s/bin\n' "$CARGO_HOME" >&2
+    printf 'cargo was not found on PATH or in %s/bin. Install Rust from https://rustup.rs\n' \
+        "$cargo_home" >&2
     exit 1
 fi
 
 export MACOSX_DEPLOYMENT_TARGET=14.0
 
-"$cargo_bin" build --release --offline
+"$cargo_bin" build --release --locked
 
 app="dist/Tada.app"
 rm -rf "$app"
@@ -48,43 +51,9 @@ cp "target/release/tada" "$app/Contents/MacOS/tada"
 # The icon is committed; this build only copies it.
 cp "assets/Tada.icns" "$app/Contents/Resources/Tada.icns"
 
-# MallocSpaceEfficient=1 lets the allocator return half-empty pages AppKit leaves
-# behind after drawing the menu: idle memory 19.8 MB -> 13.7 MB.
-cat > "$app/Contents/Info.plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>CFBundleExecutable</key>
-	<string>tada</string>
-	<key>CFBundleIconFile</key>
-	<string>Tada</string>
-	<key>CFBundleIdentifier</key>
-	<string>dev.local.tada</string>
-	<key>CFBundleName</key>
-	<string>Tada</string>
-	<key>CFBundleDisplayName</key>
-	<string>Tada</string>
-	<key>CFBundlePackageType</key>
-	<string>APPL</string>
-	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
-	<key>CFBundleVersion</key>
-	<string>0.1.0</string>
-	<key>LSEnvironment</key>
-	<dict>
-		<key>MallocSpaceEfficient</key>
-		<string>1</string>
-	</dict>
-	<key>LSMinimumSystemVersion</key>
-	<string>14.0</string>
-	<key>LSUIElement</key>
-	<true/>
-	<key>NSHighResolutionCapable</key>
-	<true/>
-</dict>
-</plist>
-PLIST
+# The version comes from Cargo.toml.
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+sed "s/VERSION/$version/" Info.plist > "$app/Contents/Info.plist"
 
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
@@ -94,7 +63,7 @@ if [ "$install" -eq 0 ]; then
     exit 0
 fi
 
-dest=${TADA_INSTALL_DIR:-/Volumes/Codex/Applications}
+dest=${TADA_INSTALL_DIR:-/Applications}
 mkdir -p "$dest"
 me=$(id -u)
 
