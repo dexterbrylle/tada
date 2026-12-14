@@ -138,6 +138,11 @@ pub fn preview_layout(
 /// thread, like [`icon::image`].
 pub fn preview(rows: &[Row], now: SystemTime, preview: &Preview) -> Retained<NSImage> {
     let (size, parts) = preview_content(rows, now, preview.disclosure);
+    let columns = parts
+        .iter()
+        .filter(|(part, _, _)| matches!(part, Part::Column(_)))
+        .count();
+    let strip = gauge_grid(columns).0;
     let state = *preview;
     let draw = block2::RcBlock::new(move |_: NSRect| {
         autoreleasepool(|_| {
@@ -155,7 +160,7 @@ pub fn preview(rows: &[Row], now: SystemTime, preview: &Preview) -> Retained<NSI
             if matches!(parts.first(), Some((Part::Column(_), _, _))) {
                 NSGraphicsContext::saveGraphicsState_class();
                 let translation = NSAffineTransform::transform();
-                translation.translateXBy_yBy(0.0, size.height - GAUGE_HEIGHT);
+                translation.translateXBy_yBy(0.0, size.height - strip);
                 translation.concat();
                 draw_divider();
                 NSGraphicsContext::restoreGraphicsState_class();
@@ -481,10 +486,12 @@ fn well(frame: NSRect, radius: f64, draw_fill: impl FnOnce()) {
     NSGraphicsContext::restoreGraphicsState_class();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn liquid(
     frame: NSRect,
     radius: f64,
     pct: u8,
+    red: bool,
     vendor: Vendor,
     meter: Meter<'_>,
     dark: bool,
@@ -493,7 +500,7 @@ fn liquid(
     if pct == 0 {
         return;
     }
-    if model::is_low_pct(pct) {
+    if red {
         fill(
             frame,
             radius,
@@ -599,12 +606,14 @@ enum Graphic {
         pool: Option<String>,
         top: f64,
         pct: u8,
+        red: bool,
         alpha: f64,
     },
     Gauge {
         vendor: Vendor,
         width: f64,
         slot: Slot,
+        red: bool,
         alpha: f64,
     },
 }
@@ -617,6 +626,7 @@ impl Graphic {
                 ref pool,
                 top,
                 pct,
+                red,
                 alpha,
             } => {
                 let frame = align_to_pixels(from_top(rect(74.0, top + 7.0, 104.0, 6.0), height));
@@ -631,6 +641,7 @@ impl Graphic {
                         portion,
                         3.0,
                         pct,
+                        red,
                         vendor,
                         Meter::Pool(pool.as_deref()),
                         dark,
@@ -642,6 +653,7 @@ impl Graphic {
                 vendor,
                 width,
                 slot,
+                red,
                 alpha,
             } => {
                 let focus = palette::gauge_alpha(vendor, state.hovered, state.disclosure);
@@ -654,6 +666,7 @@ impl Graphic {
                             rect(field.origin.x, field.origin.y, 12.0, gauge_fill_height(pct)),
                             6.0,
                             pct,
+                            red,
                             vendor,
                             Meter::Gauge,
                             dark,
@@ -770,24 +783,56 @@ impl Content {
     }
 }
 
-fn gauge(row: &Row, now: SystemTime, slot: Slot, width: f64) -> Content {
+fn gauge(row: &Row, now: SystemTime, slot: Slot, width: f64, height: f64) -> Content {
     let mut content = Content {
-        height: GAUGE_HEIGHT,
+        height,
         keeps_detail_visible: row.error.is_some(),
         ..Content::default()
     };
-    let value = match row.last_good.as_ref().map(|reading| &reading.quota) {
-        Some(Quota::Credits(c)) => model::money_text(c.remaining_cents, c.currency),
-        Some(quota) => {
-            model::vendor_value(quota).map_or_else(|| "–".into(), |pct| format!("{pct}%"))
+    let quota = row.last_good.as_ref().map(|reading| &reading.quota);
+    let (value, ink, red) = match quota {
+        Some(Quota::Credits(c)) if c.limit_cents.is_some() => {
+            let used_up = c.remaining_cents == 0;
+            let low = model::is_low_credits(c) && !used_up;
+            if used_up {
+                ("Used up".into(), Ink::Tertiary, false)
+            } else {
+                let ink = if low { Ink::Red } else { Ink::Primary };
+                (model::money_text(c.remaining_cents, c.currency), ink, low)
+            }
         }
-        None => "–".into(),
-    };
-    let ink = match slot {
-        Slot::Stub | Slot::Bar(0) => Ink::Tertiary,
-        Slot::Bar(pct) => Ink::quota(pct),
-        Slot::Dot => Ink::Primary,
-        Slot::Ring => Ink::Red,
+        Some(Quota::Credits(c)) => {
+            let ink = if model::is_low_credits(c) {
+                Ink::Red
+            } else {
+                Ink::Primary
+            };
+            (model::money_text(c.remaining_cents, c.currency), ink, false)
+        }
+        Some(quota) => {
+            let value =
+                model::vendor_value(quota).map_or_else(|| "–".into(), |pct| format!("{pct}%"));
+            let ink = match slot {
+                Slot::Stub | Slot::Bar(0) => Ink::Tertiary,
+                Slot::Bar(pct) => Ink::quota(pct),
+                Slot::Dot => Ink::Primary,
+                Slot::Ring => Ink::Red,
+            };
+            (
+                value,
+                ink,
+                matches!(slot, Slot::Bar(pct) if model::is_low_pct(pct)),
+            )
+        }
+        None => {
+            let ink = match slot {
+                Slot::Stub | Slot::Bar(0) => Ink::Tertiary,
+                Slot::Bar(pct) => Ink::quota(pct),
+                Slot::Dot => Ink::Primary,
+                Slot::Ring => Ink::Red,
+            };
+            ("–".into(), ink, false)
+        }
     };
     let alpha = if row.error.is_some() {
         FAILED_ALPHA
@@ -799,6 +844,7 @@ fn gauge(row: &Row, now: SystemTime, slot: Slot, width: f64) -> Content {
         vendor: row.vendor,
         width,
         slot,
+        red,
         alpha,
     });
     content.text(
@@ -831,18 +877,23 @@ fn gauge(row: &Row, now: SystemTime, slot: Slot, width: f64) -> Content {
     content
 }
 
-fn window_row(
+#[allow(clippy::too_many_arguments)]
+fn metric_row(
     content: &mut Content,
     vendor: Vendor,
-    pool: &Pool,
-    window: &Window,
+    pool: Option<&str>,
     top: f64,
-    now: i64,
+    pct: u8,
+    red: bool,
     alpha: f64,
+    label: &str,
+    value: &str,
+    value_style: Style,
+    trailing: &str,
+    trailing_ink: Ink,
+    trailing_tip: impl FnOnce(bool) -> Option<String>,
 ) {
     let regular = unsafe { NSFontWeightRegular };
-    let medium = unsafe { NSFontWeightMedium };
-    let label = window.label.text();
     let label_frame = rect(16.0, top, 48.0, 20.0);
     if !content
         .text(
@@ -857,47 +908,131 @@ fn window_row(
     }
     content.graphics.push(Graphic::Meter {
         vendor,
-        pool: pool.name.clone(),
+        pool: pool.map(str::to_owned),
         top,
-        pct: window.left_pct,
+        pct,
+        red,
         alpha,
     });
+    content.text(
+        value,
+        rect(188.0, top, 54.0, 20.0),
+        value_style.dimmed(alpha),
+        NSTextAlignment::Right,
+    );
+    let trailing_frame = rect(252.0, top, 68.0, 20.0);
+    let trailing_fits = content
+        .text(
+            trailing,
+            trailing_frame,
+            Style::digits(12.0, regular, trailing_ink).dimmed(alpha),
+            NSTextAlignment::Right,
+        )
+        .fits();
+    if let Some(tip) = trailing_tip(trailing_fits) {
+        content.tips.push((trailing_frame, tip));
+    }
+}
+
+fn window_row(
+    content: &mut Content,
+    vendor: Vendor,
+    pool: &Pool,
+    window: &Window,
+    top: f64,
+    now: i64,
+    alpha: f64,
+) {
+    let regular = unsafe { NSFontWeightRegular };
+    let medium = unsafe { NSFontWeightMedium };
+    let label = window.label.text();
+    let value = value_text(window.left_pct);
     let value_style = if window.left_pct == 0 {
         Style::prose(12.0, regular, Ink::Tertiary)
     } else {
         Style::digits(12.5, medium, Ink::quota(window.left_pct))
     };
-    let value = value_text(window.left_pct);
-    content.text(
-        &value,
-        rect(188.0, top, 54.0, 20.0),
-        value_style.dimmed(alpha),
-        NSTextAlignment::Right,
-    );
     let reset = timefmt::reset_text(&window.resets, now);
-    let reset_frame = rect(252.0, top, 68.0, 20.0);
-    let reset_fits = content
-        .text(
-            &reset,
-            reset_frame,
-            Style::digits(12.0, regular, Ink::Secondary).dimmed(alpha),
-            NSTextAlignment::Right,
-        )
-        .fits();
-    let tip = match &window.resets {
-        Reset::Text(text) if !reset_fits => Some(text.clone()),
-        Reset::At(_) => timefmt::reset_tooltip(&window.resets),
-        _ => None,
-    };
-    if let Some(tip) = tip {
-        content.tips.push((reset_frame, tip));
-    }
+    metric_row(
+        content,
+        vendor,
+        pool.name.as_deref(),
+        top,
+        window.left_pct,
+        model::is_low_pct(window.left_pct),
+        alpha,
+        label,
+        &value,
+        value_style,
+        &reset,
+        Ink::Secondary,
+        |reset_fits| match &window.resets {
+            Reset::Text(text) if !reset_fits => Some(text.clone()),
+            Reset::At(_) => timefmt::reset_tooltip(&window.resets),
+            _ => None,
+        },
+    );
     content
         .accessibility
         .push_str(&format!(", {label} {value}"));
     if !reset.is_empty() {
         content.accessibility.push_str(&format!(", resets {reset}"));
     }
+}
+
+fn credit_row(content: &mut Content, row: &Row, credits: &model::Credits, top: f64, alpha: f64) {
+    let regular = unsafe { NSFontWeightRegular };
+    let medium = unsafe { NSFontWeightMedium };
+    let pct = model::credits_pct(credits).unwrap_or(0);
+    let used_up = credits.remaining_cents == 0;
+    let low = model::is_low_credits(credits) && !used_up;
+    let remaining = model::money_text(credits.remaining_cents, credits.currency);
+    let limit = credits
+        .limit_cents
+        .map(|limit| model::money_text(limit, credits.currency));
+    let value = if used_up {
+        "Used up".into()
+    } else {
+        remaining.clone()
+    };
+    let value_style = if used_up {
+        Style::prose(12.0, regular, Ink::Tertiary)
+    } else {
+        Style::digits(12.5, medium, if low { Ink::Red } else { Ink::Primary })
+    };
+    let trailing = limit
+        .as_ref()
+        .map_or_else(String::new, |limit| format!("/ {limit}"));
+    let tip = limit.as_ref().map(|limit| {
+        let mut tip = format!("{remaining} of {limit} left");
+        if let Some(reset) = timefmt::reset_tooltip(&credits.resets) {
+            tip.push_str(". ");
+            tip.push_str(&reset);
+        }
+        tip
+    });
+    metric_row(
+        content,
+        row.vendor,
+        None,
+        top,
+        pct,
+        low,
+        alpha,
+        "Credits",
+        &value,
+        value_style,
+        &trailing,
+        if low { Ink::Red } else { Ink::Secondary },
+        |_| None,
+    );
+    if let Some(tip) = tip {
+        content.tips.push((rect(188.0, top, 132.0, 20.0), tip));
+    }
+    content.accessibility.push_str(&format!(
+        ", {remaining} of {} left",
+        limit.as_deref().unwrap_or_default()
+    ));
 }
 
 fn vendor_content(row: &Row, now: SystemTime, spinning: bool) -> Content {
@@ -942,7 +1077,7 @@ fn vendor_content(row: &Row, now: SystemTime, spinning: bool) -> Content {
         Some(Quota::Pools {
             pools,
             reset_credit,
-            ..
+            extra_credits,
         }) => {
             top += 4.0;
             for (index, pool) in pools.iter().enumerate() {
@@ -982,6 +1117,28 @@ fn vendor_content(row: &Row, now: SystemTime, spinning: bool) -> Content {
                 content.accessibility.push_str(&format!(", {note}"));
                 top += 16.0;
             }
+            if let Some(credits) = extra_credits {
+                top += 6.0;
+                let note = model::credits_note(credits);
+                let ink = if model::is_low_credits(credits) {
+                    Ink::Red
+                } else {
+                    Ink::Tertiary
+                };
+                content.prose(
+                    &note,
+                    top,
+                    16.0,
+                    Style::prose(12.0, regular, ink).dimmed(alpha),
+                );
+                content.accessibility.push_str(&format!(", {note}"));
+                top += 16.0;
+            }
+        }
+        Some(Quota::Credits(c)) if c.limit_cents.is_some() => {
+            top += 4.0;
+            credit_row(&mut content, row, c, top, alpha);
+            top += 20.0;
         }
         Some(Quota::Credits(c)) => {
             let ink = if model::is_low_credits(c) {
@@ -1484,7 +1641,7 @@ impl Section {
     ) -> Content {
         match self {
             Self::Gauge => Content {
-                height: GAUGE_HEIGHT,
+                height: gauge_grid(visible_gauges(rows, now).len()).0,
                 divider: true,
                 ..Content::default()
             },
@@ -1549,14 +1706,15 @@ fn preview_content(
     let mut top = 0.0;
     for section in sections(rows, disclosure, !gauges.is_empty()) {
         if section == Section::Gauge {
-            for ((row, slot), (x, width)) in gauges.iter().zip(gauge_columns(gauges.len())) {
+            let (strip, cells) = gauge_grid(gauges.len());
+            for ((row, slot), cell) in gauges.iter().zip(cells) {
                 parts.push((
                     Part::Column(row.vendor),
-                    rect(x, top, width, GAUGE_HEIGHT),
-                    gauge(row, now, *slot, width),
+                    rect(cell.x, cell.y, cell.width, cell.height),
+                    gauge(row, now, *slot, cell.width, cell.height),
                 ));
             }
-            top += GAUGE_HEIGHT;
+            top += strip;
         } else {
             let content = section.content(rows, now, disclosure, None);
             let height = content.height;
@@ -1715,8 +1873,9 @@ impl MenuContent {
         else {
             return;
         };
-        for ((row, slot), (x, width)) in gauges.iter().zip(gauge_columns(gauges.len())) {
-            let frame = rect(x, 0.0, width, GAUGE_HEIGHT);
+        let (strip, cells) = gauge_grid(gauges.len());
+        for ((row, slot), cell) in gauges.iter().zip(cells) {
+            let frame = from_top(rect(cell.x, cell.y, cell.width, cell.height), strip);
             let view = if let Some((_, view)) = self
                 .columns
                 .iter()
@@ -1735,7 +1894,7 @@ impl MenuContent {
                 self.columns.push((row.vendor, view));
                 &self.columns.last().unwrap().1
             };
-            view.update(gauge(row, now, *slot, width), frame);
+            view.update(gauge(row, now, *slot, cell.width, cell.height), frame);
         }
     }
 }
@@ -2112,6 +2271,103 @@ mod tests {
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn menu_capped_credit_tooltip_and_accessibility_name_the_exact_state() {
+        let credits = model::Credits {
+            remaining_cents: 3150,
+            limit_cents: Some(5000),
+            currency: model::Currency::Usd,
+            available: true,
+            resets: Reset::At(1_797_174_000),
+            kind: model::CreditKind::UsageCredits,
+        };
+        let content = vendor_content(
+            &row(Vendor::OpenCode, Quota::Credits(credits)),
+            UNIX_EPOCH,
+            false,
+        );
+        let tip = content
+            .tips
+            .iter()
+            .map(|(_, tip)| tip)
+            .find(|tip| tip.starts_with("$31.50 of $50.00 left"))
+            .expect("the exact state is a tooltip");
+        assert!(tip.contains(". Resets "), "{tip}");
+        assert!(content.accessibility.contains("$31.50 of $50.00 left"));
+    }
+
+    #[test]
+    fn menu_capped_credit_gauge_says_used_up_and_reds_a_low_credit_above_fourteen() {
+        let used_up = row(
+            Vendor::OpenCode,
+            Quota::Credits(model::Credits {
+                remaining_cents: 0,
+                limit_cents: Some(5000),
+                currency: model::Currency::Usd,
+                available: true,
+                resets: Reset::Unknown,
+                kind: model::CreditKind::UsageCredits,
+            }),
+        );
+        let content = gauge(&used_up, UNIX_EPOCH, Slot::Bar(0), 78.0, 112.0);
+        assert!(content.text.iter().any(|text| text.value == "Used up"));
+        assert!(!content
+            .graphics
+            .iter()
+            .any(|graphic| matches!(graphic, Graphic::Gauge { red: true, .. })));
+
+        let low = row(
+            Vendor::OpenCode,
+            Quota::Credits(model::Credits {
+                remaining_cents: 80,
+                limit_cents: Some(200),
+                currency: model::Currency::Usd,
+                available: true,
+                resets: Reset::Unknown,
+                kind: model::CreditKind::UsageCredits,
+            }),
+        );
+        let content = gauge(&low, UNIX_EPOCH, Slot::Bar(40), 78.0, 112.0);
+        assert!(content.text.iter().any(|text| text.value == "$0.80"));
+        assert!(content
+            .graphics
+            .iter()
+            .any(|graphic| matches!(graphic, Graphic::Gauge { red: true, .. })));
+    }
+
+    #[test]
+    fn menu_extra_credits_sit_below_the_reset_credit_line() {
+        let quota = Quota::Pools {
+            pools: vec![Pool {
+                name: None,
+                windows: vec![Window {
+                    label: model::Label::FiveHour,
+                    left_pct: 80,
+                    resets: Reset::Unknown,
+                    in_icon: true,
+                }],
+            }],
+            reset_credit: Some(model::ResetCredit {
+                count: 1,
+                expires_at: None,
+            }),
+            extra_credits: Some(model::Credits::prepaid_usd(50, true)),
+        };
+        let content = vendor_content(&row(Vendor::Claude, quota), UNIX_EPOCH, false);
+        let reset = content
+            .text
+            .iter()
+            .find(|text| text.value.starts_with("1 free reset"))
+            .expect("the reset credit line");
+        let note = content
+            .text
+            .iter()
+            .find(|text| text.value.starts_with("Prepaid:"))
+            .expect("the extra credit line");
+        assert!(note.frame.origin.y > reset.frame.origin.y);
+        assert!(content.accessibility.contains("Prepaid: $0.50 left"));
     }
 
     #[test]

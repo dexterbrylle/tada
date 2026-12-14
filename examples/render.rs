@@ -4,8 +4,8 @@ use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
 use ai_quota::model::{
-    Credits, Disclosure, Label, Pool, ProbeError, Quota, Reading, Reset, ResetCredit, Row, Vendor,
-    Window,
+    CreditKind, Credits, Currency, Disclosure, Label, Pool, ProbeError, Quota, Reading, Reset,
+    ResetCredit, Row, Vendor, Window,
 };
 use ai_quota::{icon, menu};
 use block2::RcBlock;
@@ -30,6 +30,9 @@ enum Scenario {
     Low,
     Failed,
     Fewer,
+    Five,
+    Six,
+    Eight,
     Empty,
 }
 
@@ -40,6 +43,9 @@ impl Scenario {
             Self::Low => "low",
             Self::Failed => "failed",
             Self::Fewer => "fewer",
+            Self::Five => "five",
+            Self::Six => "six",
+            Self::Eight => "eight",
             Self::Empty => "empty",
         }
     }
@@ -94,6 +100,43 @@ impl Scenario {
                 row(Vendor::Claude, pools(claude(76, 88, 198), None)),
                 row(Vendor::Codex, Quota::NoPlanLimits),
             ],
+            Self::Five => vec![
+                row(Vendor::Claude, pools(claude(96, 86, 171), None)),
+                row(Vendor::Codex, pools(codex(100, 91, 298), Some(credit))),
+                row(Vendor::Antigravity, agy(97, 83, 298)),
+                balance(1267),
+                row(
+                    Vendor::Moonshot,
+                    Quota::Credits(Credits::prepaid_usd(0, true)),
+                ),
+            ],
+            Self::Six => vec![
+                row(
+                    Vendor::Claude,
+                    pools_with(claude(96, 86, 171), None, Some(usage_credits(1420, 5000))),
+                ),
+                row(Vendor::Codex, pools(codex(100, 91, 298), Some(credit))),
+                row(Vendor::Antigravity, agy(97, 83, 298)),
+                capped(Vendor::OpenCode, 3150, 5000),
+                balance(1267),
+                capped(Vendor::Omp, 1840, 2500),
+            ],
+            Self::Eight => vec![
+                row(
+                    Vendor::Claude,
+                    pools_with(claude(96, 86, 171), None, Some(usage_credits(1420, 5000))),
+                ),
+                row(Vendor::Codex, pools(codex(100, 91, 298), Some(credit))),
+                row(Vendor::Antigravity, agy(97, 83, 298)),
+                capped(Vendor::OpenCode, 3150, 5000),
+                capped(Vendor::Omp, 80, 200),
+                row(Vendor::Kimi, pools(claude(74, 68, 198), None)),
+                balance(1267),
+                row(
+                    Vendor::Moonshot,
+                    Quota::Credits(Credits::prepaid_usd(640, true)),
+                ),
+            ],
             Self::Empty => Vec::new(),
         }
     }
@@ -122,11 +165,34 @@ fn plan(name: Option<&str>, session: Option<(u8, i64)>, week: (u8, i64)) -> Pool
 }
 
 fn pools(pool: Pool, reset_credit: Option<ResetCredit>) -> Quota {
+    pools_with(pool, reset_credit, None)
+}
+
+fn pools_with(
+    pool: Pool,
+    reset_credit: Option<ResetCredit>,
+    extra_credits: Option<Credits>,
+) -> Quota {
     Quota::Pools {
         pools: vec![pool],
         reset_credit,
-        extra_credits: None,
+        extra_credits,
     }
+}
+
+fn usage_credits(remaining: u32, limit: u32) -> Credits {
+    Credits {
+        remaining_cents: remaining,
+        limit_cents: Some(limit),
+        currency: Currency::Usd,
+        available: true,
+        resets: Reset::Text("1 Jan".into()),
+        kind: CreditKind::UsageCredits,
+    }
+}
+
+fn capped(vendor: Vendor, remaining: u32, limit: u32) -> Row {
+    row(vendor, Quota::Credits(usage_credits(remaining, limit)))
 }
 
 fn row(vendor: Vendor, quota: Quota) -> Row {
@@ -291,6 +357,9 @@ fn main() -> io::Result<()> {
         Scenario::Low,
         Scenario::Failed,
         Scenario::Fewer,
+        Scenario::Five,
+        Scenario::Six,
+        Scenario::Eight,
         Scenario::Empty,
     ] {
         render(out, scenario, false)?;
