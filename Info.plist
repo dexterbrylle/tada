@@ -7,7 +7,7 @@
 	<key>CFBundleIconFile</key>
 	<string>Tada</string>
 	<key>CFBundleIdentifier</key>
-	<string>dev.local.tada</string>
+	<string>com.dexterbrylle.tada</string>
 	<key>CFBundleName</key>
 	<string>Tada</string>
 	<key>CFBundleDisplayName</key>

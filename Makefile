@@ -11,6 +11,14 @@ app:
 install:
 	sh scripts/build-app.sh --install
 
+# A signed .dmg that has not been notarized, to check the packaging.
+dmg:
+	sh scripts/release-dmg.sh --no-notarize
+
+# The signed, notarized .dmg that goes on GitHub Releases.
+release:
+	sh scripts/release-dmg.sh
+
 test:
 	cargo test --locked
 	cargo clippy --locked --all-targets -- -D warnings
@@ -30,4 +38,4 @@ clean:
 	cargo clean
 	rm -rf dist
 
-.PHONY: app install test icon screenshot clean
+.PHONY: app install dmg release test icon screenshot clean

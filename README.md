@@ -49,8 +49,17 @@ Tada sends nothing to anyone else. It has no analytics.
 
 ## Install
 
-There is no download yet, so build it. You need macOS 14 or later (tested on Apple silicon), the
-Xcode command line tools and [Rust](https://rustup.rs).
+You need an Apple silicon Mac with macOS 14 or later.
+
+Download the `.dmg` from [GitHub Releases](https://github.com/dexterbrylle/tada/releases/latest),
+open it and drag Tada to Applications. It is signed with a Developer ID and notarized by Apple. To
+update, download the new one and replace the app.
+
+Open Tada, and turn on **Open at login** in its menu if you want it there every day.
+
+### Build from source
+
+You need the Xcode command line tools and [Rust](https://rustup.rs).
 
 ```sh
 git clone https://github.com/dexterbrylle/tada.git
@@ -58,8 +67,7 @@ cd tada
 make install
 ```
 
-This puts `Tada.app` in `/Applications`. Open it, and turn on **Open at login** in its menu if you
-want it there every day. To update, pull and run `make install` again.
+This puts `Tada.app` in `/Applications`. To update, pull and run `make install` again.
 
 To install somewhere else, run `TADA_INSTALL_DIR=/some/folder make install`, or put
 `TADA_INSTALL_DIR=/some/folder` in a git-ignored `local.env` file to keep it across updates.
@@ -100,6 +108,8 @@ DeepSeek
 
 ```sh
 make             # build dist/Tada.app
+make dmg         # package a signed .dmg, without notarizing
+make release     # package, sign and notarize the .dmg
 make test        # tests and clippy
 make screenshot  # redraw the README screenshots
 make icon        # rebuild assets/Tada.icns from the SVG
@@ -122,6 +132,14 @@ parser against it. A tool is only added when reading it costs nothing and needs 
 OpenCode, OMP and Kimi already have a colour and a place in the menu, but no one has captured a
 working reply from them yet. If you use one of them, open an issue or pull request with a cleaned
 capture.
+
+`make dmg` and `make release` need a Developer ID. Set `TADA_SIGN_IDENTITY` to yours, and for
+`make release` set `TADA_NOTARY_PROFILE` to a `notarytool` keychain profile.
+
+## Support
+
+Tada is free. If it helps you, you can support it on [Ko-fi](https://ko-fi.com/dexterbrylle) or
+[Buy Me a Coffee](https://buymeacoffee.com/dexterbrylle).
 
 ## License
 

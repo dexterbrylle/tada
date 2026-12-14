@@ -1,5 +1,6 @@
 #!/bin/sh
-# Builds "Tada.app" in dist/, ad-hoc signs it, and optionally installs it.
+# Builds "Tada.app" in dist/, signs it, and optionally installs it.
+# The signature is ad-hoc unless TADA_SIGN_IDENTITY names a Developer ID.
 set -eu
 
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -55,7 +56,11 @@ cp "assets/Tada.icns" "$app/Contents/Resources/Tada.icns"
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
 sed "s/VERSION/$version/" Info.plist > "$app/Contents/Info.plist"
 
-codesign --force --sign - "$app"
+if [ -n "${TADA_SIGN_IDENTITY:-}" ]; then
+    codesign --force --options runtime --timestamp --sign "$TADA_SIGN_IDENTITY" "$app"
+else
+    codesign --force --sign - "$app"
+fi
 codesign --verify --strict "$app"
 printf 'Built %s\n' "$app"
 
@@ -109,7 +114,8 @@ quit_copies() {
 # Refuse to replace a different app that happens to be called Tada.app.
 if [ -e "$dest/Tada.app" ]; then
     id=$(bundle_id "$dest/Tada.app")
-    if [ "$id" != "dev.local.tada" ]; then
+    # dev.local.tada is what builds before 0.1.0 used.
+    if [ "$id" != "com.dexterbrylle.tada" ] && [ "$id" != "dev.local.tada" ]; then
         printf '%s is not Tada (bundle identifier %s); leaving it alone\n' \
             "$dest/Tada.app" "${id:-unreadable}" >&2
         exit 1
