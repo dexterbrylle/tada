@@ -444,6 +444,26 @@ mod tests {
     }
 
     #[test]
+    fn multi_an_unread_prepaid_vendor_is_a_credit_and_an_unread_plan_is_a_bar() {
+        let mut rows = vec![
+            plan(Vendor::Claude, 80),
+            plan(Vendor::Codex, 90),
+            plan(Vendor::Antigravity, 70),
+            plan(Vendor::OpenCode, 60),
+            unread(Vendor::Moonshot),
+        ];
+        assert_eq!(
+            slots(&rows, at(NOW)),
+            [Slot::Bar(80), Slot::Bar(90), Slot::Bar(70), Slot::Stub]
+        );
+        rows[4] = unread(Vendor::Kimi);
+        assert_eq!(
+            slots(&rows, at(NOW)),
+            [Slot::Bar(80), Slot::Bar(90), Slot::Bar(70), Slot::Bar(60)]
+        );
+    }
+
+    #[test]
     fn multi_no_plan_limits_rows_do_not_count_towards_five() {
         let rows = [
             plan(Vendor::Claude, 80),
