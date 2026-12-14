@@ -4,6 +4,8 @@
 
 A small menu bar app that shows how much quota your AI coding tools have left.
 
+[Download for Mac](https://github.com/dexterbrylle/tada/releases/latest) · [Website](https://tada.dexterbrylle.com) · [Support on Ko-fi](https://ko-fi.com/dexterbrylle)
+
 <img src="docs/menubar.png" width="44" alt="The Tada menu bar icon: three emptying bars and a low-balance ring">
 
 <img src="docs/menu.png" width="336" alt="The Tada menu: a gauge for each tool, then every limit with its reset time">
