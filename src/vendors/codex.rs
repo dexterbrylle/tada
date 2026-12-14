@@ -9,7 +9,9 @@ use crate::probe::{ProbeEnv, ProbeInput, ProbeSpec, TIMEOUT};
 // The API-key output shape for Quota::NoPlanLimits is unverified: it is
 // expected to be a JSON-RPC error on id 2 asking for ChatGPT authentication.
 const REQUESTS: &str = concat!(
-    r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"ai-quota","version":"0.1.0"}}}"#,
+    r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"tada","version":""#,
+    env!("CARGO_PKG_VERSION"),
+    r#""}}}"#,
     "\n",
     r#"{"method":"initialized"}"#,
     "\n",
@@ -324,6 +326,23 @@ mod tests {
         // Above 100 is not refused: it is a used-up window, 0% left.
         let over = br#"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":150,"windowDurationMins":300}}}}"#;
         assert_eq!(windows(&parse(over).unwrap())[0].left_pct, 0);
+    }
+
+    #[test]
+    fn the_client_is_named_tada() {
+        let mut lines = REQUESTS.lines();
+        let first: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        let client = &first["params"]["clientInfo"];
+        assert_eq!(client["name"], "tada");
+        assert_eq!(client["version"], env!("CARGO_PKG_VERSION"));
+        let rest: Vec<&str> = lines.collect();
+        assert_eq!(
+            rest,
+            vec![
+                r#"{"method":"initialized"}"#,
+                r#"{"id":2,"method":"account/rateLimits/read"}"#,
+            ]
+        );
     }
 
     #[test]

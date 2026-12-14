@@ -53,7 +53,8 @@ fn toggle_all_from_every_state() {
 /// rows are always listed; the others only when opened.
 #[test]
 fn detail_vendors_for_every_kind_of_row() {
-    let kinds: [(&str, fn(Vendor) -> Row, bool); 7] = [
+    type RowKind = (&'static str, fn(Vendor) -> Row, bool);
+    let kinds: [RowKind; 7] = [
         ("healthy", |v| row(v, percent(50), NOW), false),
         ("unread", unread, false),
         (

@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::model::Vendor;
@@ -92,17 +92,65 @@ pub fn detect(
 
 const PATH_MARKER: &str = "AI_QUOTA_PATH:";
 
-fn shell_spec(home: &Path, name: &str) -> ProbeSpec {
-    ProbeSpec {
-        program: PathBuf::from("/bin/zsh"),
-        // command -v prints nothing on failure, and the marker keeps a profile's
-        // own output from being read as the answer.
-        args: vec![
+/// The only shells Tada will ever run. Anything else, including `/bin/sh` or a
+/// relative name, falls back to `/bin/zsh`.
+const LOGIN_SHELLS: [&str; 6] = [
+    "/bin/zsh",
+    "/bin/bash",
+    "/opt/homebrew/bin/bash",
+    "/usr/local/bin/bash",
+    "/opt/homebrew/bin/fish",
+    "/usr/local/bin/fish",
+];
+
+/// The shells to try, in order: the user's shell when it is one of the six and
+/// is executable, then `/bin/zsh` once as the fallback. Pure, so tests never
+/// have to touch the process environment.
+fn login_shells(shell: Option<&OsStr>, executable: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let zsh = PathBuf::from("/bin/zsh");
+    let user = shell
+        .and_then(|value| {
+            LOGIN_SHELLS
+                .iter()
+                .map(PathBuf::from)
+                .find(|path| path.as_os_str() == value)
+        })
+        .filter(|path| executable(path));
+    let mut shells = Vec::with_capacity(2);
+    if let Some(user) = user {
+        shells.push(user);
+    }
+    if shells.first() != Some(&zsh) {
+        shells.push(zsh);
+    }
+    shells
+}
+
+fn shell_args(shell: &Path, name: &str) -> Vec<OsString> {
+    if shell.file_name() == Some(OsStr::new("fish")) {
+        vec![
+            OsString::from("-l"),
+            OsString::from("-c"),
+            OsString::from(format!(
+                "set -l p (command -v {name} 2>/dev/null); and printf '{PATH_MARKER}%s\\n' \"$p\""
+            )),
+        ]
+    } else {
+        vec![
             OsString::from("-lc"),
             OsString::from(format!(
                 "if p=$(command -v {name} 2>/dev/null); then printf '{PATH_MARKER}%s\\n' \"$p\"; fi"
             )),
-        ],
+        ]
+    }
+}
+
+fn shell_spec(home: &Path, shell: &Path, name: &str) -> ProbeSpec {
+    ProbeSpec {
+        program: shell.to_path_buf(),
+        // command -v prints nothing on failure, and the marker keeps a profile's
+        // own output from being read as the answer.
+        args: shell_args(shell, name),
         env: vec![(OsString::from("HOME"), home.as_os_str().to_os_string())],
         work_dir: home.join("Library/Application Support/Tada/work"),
         input: ProbeInput::Null,
@@ -119,6 +167,13 @@ fn marked_path(output: &[u8]) -> Option<PathBuf> {
         .find(|path| path.is_absolute() && executable_file(path))
 }
 
+fn lookup_with(shells: &[PathBuf], home: &Path, name: &str) -> Option<PathBuf> {
+    shells.iter().find_map(|shell| {
+        let output = crate::probe::run(&shell_spec(home, shell, name)).ok()?;
+        marked_path(&output)
+    })
+}
+
 pub fn shell_lookup(name: &str) -> Option<PathBuf> {
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return None;
@@ -126,9 +181,9 @@ pub fn shell_lookup(name: &str) -> Option<PathBuf> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"));
-    let spec = shell_spec(&home, name);
-    let output = crate::probe::run(&spec).ok()?;
-    marked_path(&output)
+    let shell = std::env::var_os("SHELL");
+    let shells = login_shells(shell.as_deref(), &executable_file);
+    lookup_with(&shells, &home, name)
 }
 
 #[cfg(test)]
@@ -246,7 +301,7 @@ mod tests {
     #[test]
     fn the_shell_command_marks_its_answer() {
         let home = Path::new("/Users/user");
-        let spec = shell_spec(home, "claude");
+        let spec = shell_spec(home, Path::new("/bin/zsh"), "claude");
         assert_eq!(
             spec.work_dir,
             home.join("Library/Application Support/Tada/work")
@@ -255,6 +310,141 @@ mod tests {
         assert!(command.contains("command -v claude"), "{command}");
         assert!(command.contains(PATH_MARKER), "{command}");
         assert!(command.contains("2>/dev/null"), "{command}");
+    }
+
+    fn all_executable(_: &Path) -> bool {
+        true
+    }
+
+    #[test]
+    fn login_shell_each_accepted_path_is_tried_first() {
+        for path in LOGIN_SHELLS {
+            let shells = login_shells(Some(OsStr::new(path)), &all_executable);
+            assert_eq!(shells.first().unwrap(), Path::new(path), "{path}");
+            if path == "/bin/zsh" {
+                assert_eq!(shells, vec![PathBuf::from("/bin/zsh")]);
+            } else {
+                assert_eq!(
+                    shells,
+                    vec![PathBuf::from(path), PathBuf::from("/bin/zsh")],
+                    "{path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn login_shell_rejected_values_give_only_zsh() {
+        for value in [
+            "",
+            "zsh",
+            "/bin/sh",
+            "/usr/bin/bash",
+            "/opt/homebrew/bin/fish ",
+            "/bin/zsh-evil",
+        ] {
+            assert_eq!(
+                login_shells(Some(OsStr::new(value)), &all_executable),
+                vec![PathBuf::from("/bin/zsh")],
+                "{value:?}"
+            );
+        }
+        assert_eq!(
+            login_shells(None, &all_executable),
+            vec![PathBuf::from("/bin/zsh")]
+        );
+    }
+
+    #[test]
+    fn login_shell_must_be_an_executable_file() {
+        assert_eq!(
+            login_shells(Some(OsStr::new("/bin/bash")), &|_| false),
+            vec![PathBuf::from("/bin/zsh")]
+        );
+    }
+
+    #[test]
+    fn login_shell_never_runs_zsh_twice() {
+        for value in ["/bin/zsh", "/bin/bash", "/bin/sh", "nonsense"] {
+            let shells = login_shells(Some(OsStr::new(value)), &all_executable);
+            assert_eq!(
+                shells
+                    .iter()
+                    .filter(|path| path.as_path() == Path::new("/bin/zsh"))
+                    .count(),
+                1,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn login_shell_posix_command_for_zsh_and_bash() {
+        for shell in ["/bin/zsh", "/bin/bash", "/opt/homebrew/bin/bash"] {
+            let spec = shell_spec(Path::new("/Users/user"), Path::new(shell), "claude");
+            assert_eq!(spec.args.len(), 2, "{shell}");
+            assert_eq!(spec.args[0], OsString::from("-lc"), "{shell}");
+            let command = spec.args[1].to_string_lossy().into_owned();
+            assert_eq!(
+                command,
+                "if p=$(command -v claude 2>/dev/null); then printf 'AI_QUOTA_PATH:%s\\n' \"$p\"; fi",
+                "{shell}"
+            );
+        }
+    }
+
+    #[test]
+    fn login_shell_fish_arguments() {
+        for shell in ["/opt/homebrew/bin/fish", "/usr/local/bin/fish"] {
+            let spec = shell_spec(Path::new("/Users/user"), Path::new(shell), "claude");
+            assert_eq!(
+                spec.args,
+                vec![
+                    OsString::from("-l"),
+                    OsString::from("-c"),
+                    OsString::from(
+                        "set -l p (command -v claude 2>/dev/null); and printf 'AI_QUOTA_PATH:%s\\n' \"$p\""
+                    ),
+                ],
+                "{shell}"
+            );
+        }
+    }
+
+    #[test]
+    fn login_shell_fallback_order() {
+        let shells = login_shells(Some(OsStr::new("/opt/homebrew/bin/fish")), &all_executable);
+        assert_eq!(
+            shells,
+            vec![
+                PathBuf::from("/opt/homebrew/bin/fish"),
+                PathBuf::from("/bin/zsh"),
+            ]
+        );
+    }
+
+    #[test]
+    fn login_shell_second_shell_can_find_the_program() {
+        let home = temp_home("fallback");
+        let claude = home.join("bin/claude");
+        make_executable(&claude);
+        let first = home.join("shells/first");
+        let second = home.join("shells/second");
+        make_executable(&first);
+        make_executable(&second);
+        std::fs::write(&first, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::write(
+            &second,
+            format!(
+                "#!/bin/sh\nprintf '{PATH_MARKER}%s\\n' {}\n",
+                claude.display()
+            ),
+        )
+        .unwrap();
+
+        let shells = vec![first, second];
+        assert_eq!(lookup_with(&shells, &home, "claude"), Some(claude));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
