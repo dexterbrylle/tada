@@ -158,6 +158,10 @@ fn split_offset(rest: &str) -> Option<(&str, i64)> {
     let (time, offset_text) = rest.split_at(sign_at);
     let sign = if offset_text.starts_with('-') { -1 } else { 1 };
     let digits = &offset_text[1..];
+    // The slices below cut by byte, which panics inside a longer character.
+    if !digits.is_ascii() {
+        return None;
+    }
     let (hours, minutes) = match digits.len() {
         2 => (parse_u32(digits)?, 0),
         4 => (parse_u32(&digits[..2])?, parse_u32(&digits[2..])?),
@@ -404,6 +408,13 @@ mod tests {
         assert_eq!(parse_rfc3339("not a time"), None);
         assert_eq!(parse_rfc3339("2026-13-20T04:13:57Z"), None);
         assert_eq!(parse_rfc3339("2026-12-20T04:13:57"), None);
+    }
+
+    #[test]
+    fn an_offset_that_is_not_ascii_is_refused() {
+        // Four bytes long, like "0800", but byte 2 is inside a character.
+        assert_eq!(parse_rfc3339("2026-12-20T04:13:57+a€"), None);
+        assert_eq!(parse_rfc3339("2026-12-20T04:13:57-€a"), None);
     }
 
     #[test]
