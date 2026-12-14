@@ -157,6 +157,7 @@ pub fn parse(bytes: &[u8]) -> Result<Quota, ProbeError> {
             windows,
         }],
         reset_credit,
+        extra_credits: None,
     })
 }
 

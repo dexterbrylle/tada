@@ -230,7 +230,7 @@ fn one_probe_at_a_time_in_vendor_order() {
         assert_eq!(seen[i - 1], format!("start {v}"), "{seen:?}");
     }
     assert_eq!(f.log(), ["claude", "codex", "agy"]);
-    assert_eq!(vendors(&rows), Vendor::ALL);
+    assert_eq!(vendors(&rows), FOUR);
     assert_eq!(
         rows[3].error,
         Some(ProbeError::Notice("Key is stored by a command, not supported".into()))

@@ -335,7 +335,18 @@ pub fn gauge_caption(row: &Row, now: i64) -> String {
         return String::new();
     };
     match &reading.quota {
-        Quota::Balance { .. } => "Prepaid".to_string(),
+        Quota::Credits(c) => {
+            let reset = reset_text(&c.resets, now);
+            if !reset.is_empty() {
+                return reset;
+            }
+            match c.kind {
+                model::CreditKind::Prepaid => "Prepaid",
+                model::CreditKind::ApiCredits => "API credits",
+                model::CreditKind::UsageCredits => "Credits",
+            }
+            .to_string()
+        }
         Quota::Pools { .. } => model::limiting_window(&reading.quota)
             .map(|window| reset_text(&window.resets, now))
             .unwrap_or_default(),
@@ -649,6 +660,7 @@ mod tests {
                 windows,
             }],
             reset_credit: None,
+            extra_credits: None,
         }
     }
 
@@ -688,10 +700,7 @@ mod tests {
             gauge_caption(
                 &caption_row(
                     Vendor::DeepSeek,
-                    Quota::Balance {
-                        cents: 301,
-                        available: true
-                    }
+                    Quota::Credits(model::Credits::prepaid_usd(301, true))
                 ),
                 GAUGE_NOW
             ),
@@ -700,6 +709,48 @@ mod tests {
         assert_eq!(
             gauge_caption(&caption_row(Vendor::Codex, Quota::NoPlanLimits), GAUGE_NOW),
             ""
+        );
+    }
+
+    #[test]
+    fn a_credit_caption_names_the_kind_or_its_reset() {
+        use crate::model::{CreditKind, Credits, Currency, Vendor};
+        let credit = |kind, resets| {
+            caption_row(
+                Vendor::OpenCode,
+                Quota::Credits(Credits {
+                    remaining_cents: 3150,
+                    limit_cents: Some(5000),
+                    currency: Currency::Usd,
+                    available: true,
+                    resets,
+                    kind,
+                }),
+            )
+        };
+        for (kind, text) in [
+            (CreditKind::Prepaid, "Prepaid"),
+            (CreditKind::ApiCredits, "API credits"),
+            (CreditKind::UsageCredits, "Credits"),
+        ] {
+            assert_eq!(
+                gauge_caption(&credit(kind, Reset::Unknown), GAUGE_NOW),
+                text
+            );
+        }
+        assert_eq!(
+            gauge_caption(
+                &credit(CreditKind::UsageCredits, Reset::At(GAUGE_NOW + 3600)),
+                GAUGE_NOW
+            ),
+            "1h 00m"
+        );
+        assert_eq!(
+            gauge_caption(
+                &credit(CreditKind::UsageCredits, Reset::Text("soon".into())),
+                GAUGE_NOW
+            ),
+            "soon"
         );
     }
 

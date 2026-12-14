@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::model::Vendor;
 use crate::probe::{ProbeInput, ProbeSpec, TIMEOUT};
+use crate::vendors::balance;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Installed {
@@ -33,20 +34,14 @@ fn find_program(search: &[PathBuf], name: &str) -> Option<PathBuf> {
         .find(|candidate| executable_file(candidate))
 }
 
-/// Pi stores its credentials in `~/.pi/agent/auth.json`. Only existence of the
-/// DeepSeek entry matters here; the file is parsed again by the DeepSeek probe.
-fn pi_has_deepseek(home: &Path) -> bool {
-    let bytes = std::fs::read(home.join(".pi/agent/auth.json"));
-    let Ok(bytes) = bytes else {
+/// Pi stores its credentials in `~/.pi/agent/auth.json`. Only the existence of
+/// the provider's object matters here; the probe reads its key.
+fn pi_has_provider(home: &Path, provider: &str) -> bool {
+    let Ok(bytes) = std::fs::read(home.join(".pi/agent/auth.json")) else {
         return false;
     };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return false;
-    };
-    value
-        .get("deepseek")
-        .map(serde_json::Value::is_object)
-        .unwrap_or(false)
+    balance::pi_entry(&bytes, provider)
+        .is_ok_and(|entry| entry.is_some_and(|entry| entry.is_object))
 }
 
 pub fn detect(
@@ -61,8 +56,13 @@ pub fn detect(
             Vendor::Claude => ("claude", home.join(".claude")),
             Vendor::Codex => ("codex", home.join(".codex/auth.json")),
             Vendor::Antigravity => ("agy", home.join(".gemini/antigravity-cli")),
-            Vendor::DeepSeek => {
-                if pi_has_deepseek(home) {
+            Vendor::DeepSeek | Vendor::Moonshot => {
+                let provider = if vendor == Vendor::DeepSeek {
+                    "deepseek"
+                } else {
+                    "moonshotai"
+                };
+                if pi_has_provider(home, provider) {
                     installed.push(Installed {
                         vendor,
                         program: None,
@@ -70,6 +70,8 @@ pub fn detect(
                 }
                 continue;
             }
+            // Not probed on this machine: they exist in the model only.
+            Vendor::OpenCode | Vendor::Omp | Vendor::Kimi => continue,
         };
 
         // The setup marker comes first: a vendor that was never set up costs no
@@ -497,6 +499,44 @@ mod tests {
     }
 
     #[test]
+    fn moonshot_comes_from_pis_auth_file() {
+        let home = temp_home("moonshot");
+        std::fs::create_dir_all(home.join(".pi/agent")).unwrap();
+        std::fs::write(
+            home.join(".pi/agent/auth.json"),
+            br#"{"openai-codex":{"access":"x"},"moonshotai":{"key":"sk-test"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect(&home, &[], &no_shell),
+            vec![Installed {
+                vendor: Vendor::Moonshot,
+                program: None,
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_pi_entry_counts_even_when_it_holds_an_oauth_login() {
+        let home = temp_home("oauth");
+        std::fs::create_dir_all(home.join(".pi/agent")).unwrap();
+        std::fs::write(
+            home.join(".pi/agent/auth.json"),
+            br#"{"openai-codex":{"type":"oauth","access":"x"},"moonshotai":{"type":"oauth","refresh":"y"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect(&home, &[], &no_shell),
+            vec![Installed {
+                vendor: Vendor::Moonshot,
+                program: None,
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn order_is_always_the_vendor_order() {
         let home = temp_home("order");
         let search = vec![home.join(".local/bin")];
@@ -518,7 +558,15 @@ mod tests {
             .into_iter()
             .map(|item| item.vendor)
             .collect();
-        assert_eq!(vendors, Vendor::ALL.to_vec());
+        assert_eq!(
+            vendors,
+            vec![
+                Vendor::Claude,
+                Vendor::Codex,
+                Vendor::Antigravity,
+                Vendor::DeepSeek
+            ]
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 

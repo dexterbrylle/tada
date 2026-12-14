@@ -10,6 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ai_quota::model::*;
 use objc2_foundation::{NSDate, NSTimeZone};
 
+pub mod shot;
+
 /// A fresh folder under the temporary directory, removed on drop.
 pub struct TempHome(PathBuf);
 
@@ -136,6 +138,14 @@ pub fn local(t: i64) -> Local {
     }
 }
 
+/// The four vendors of phase 1, whose behaviour must not regress.
+pub const FOUR: [Vendor; 4] = [
+    Vendor::Claude,
+    Vendor::Codex,
+    Vendor::Antigravity,
+    Vendor::DeepSeek,
+];
+
 pub fn window(label: Label, left_pct: u8, resets: Reset, in_icon: bool) -> Window {
     Window { label, left_pct, resets, in_icon }
 }
@@ -145,7 +155,11 @@ pub fn pool(windows: Vec<Window>) -> Pool {
 }
 
 pub fn pools(pools: Vec<Pool>) -> Quota {
-    Quota::Pools { pools, reset_credit: None }
+    Quota::Pools {
+        pools,
+        reset_credit: None,
+        extra_credits: None,
+    }
 }
 
 /// A quota with one in-icon window at `pct`.
@@ -154,7 +168,7 @@ pub fn percent(pct: u8) -> Quota {
 }
 
 pub fn balance(cents: u32, available: bool) -> Quota {
-    Quota::Balance { cents, available }
+    Quota::Credits(Credits::prepaid_usd(cents, available))
 }
 
 pub fn row(vendor: Vendor, quota: Quota, read_at: i64) -> Row {

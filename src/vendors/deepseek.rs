@@ -1,142 +1,56 @@
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::Value;
 
-use crate::model::{ProbeError, Quota};
-use crate::probe::{ProbeEnv, ProbeInput, ProbeSpec, TIMEOUT};
+use crate::model::{Credits, ProbeError, Quota};
+use crate::probe::{ProbeEnv, ProbeSpec};
+
+use super::balance::{self, cents_from_value, failed};
 
 pub const URL: &str = "https://api.deepseek.com/user/balance";
-pub const COMMAND_KEY_NOTICE: &str = "Key is stored by a command, not supported";
-
-fn failed(reason: &str) -> ProbeError {
-    ProbeError::Failed(reason.to_string())
-}
-
-/// Reads a decimal money amount as whole cents. Digits past the second decimal
-/// place are dropped rather than rounded, and a negative balance is zero.
-fn cents_from_text(text: &str) -> Option<u32> {
-    let text = text.trim();
-    let (negative, unsigned) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text),
-    };
-    let (whole, fraction) = match unsigned.split_once('.') {
-        Some((whole, fraction)) => (whole, fraction),
-        None => (unsigned, ""),
-    };
-    if !whole.bytes().all(|b| b.is_ascii_digit()) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    // "", "-" and "-." hold no digit, so they are not numbers at all.
-    if whole.is_empty() && fraction.is_empty() {
-        return None;
-    }
-    if negative {
-        return Some(0);
-    }
-    let whole: u64 = whole.parse().ok()?;
-    let mut digits = fraction.bytes();
-    let d1 = digits.next().map_or(0, |b| (b - b'0') as u64);
-    let d2 = digits.next().map_or(0, |b| (b - b'0') as u64);
-    let cents = whole.saturating_mul(100).saturating_add(d1 * 10 + d2);
-    Some(cents.min(u32::MAX as u64) as u32)
-}
+pub const COMMAND_KEY_NOTICE: &str = balance::COMMAND_KEY_NOTICE;
 
 pub fn parse(bytes: &[u8]) -> Result<Quota, ProbeError> {
-    let value: Value =
-        serde_json::from_slice(bytes).map_err(|_| failed("DeepSeek output is not JSON"))?;
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|_| failed("DeepSeek output is not JSON".to_string()))?;
 
     let available = value
         .get("is_available")
         .and_then(Value::as_bool)
-        .ok_or_else(|| failed("the DeepSeek reply has no availability flag"))?;
+        .ok_or_else(|| failed("the DeepSeek reply has no availability flag".to_string()))?;
 
     let infos = value
         .get("balance_infos")
         .and_then(Value::as_array)
-        .ok_or_else(|| failed("the DeepSeek reply has no balances"))?;
+        .ok_or_else(|| failed("the DeepSeek reply has no balances".to_string()))?;
     let usd = infos
         .iter()
         .find(|info| info.get("currency").and_then(Value::as_str) == Some("USD"))
-        .ok_or_else(|| failed("the DeepSeek reply has no USD balance"))?;
+        .ok_or_else(|| failed("the DeepSeek reply has no USD balance".to_string()))?;
 
-    let text = match usd.get("total_balance") {
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Number(number)) => number.to_string(),
-        _ => return Err(failed("the DeepSeek reply has no USD total")),
-    };
-    let cents = cents_from_text(&text).ok_or_else(|| failed("the USD total is not a number"))?;
+    let cents = usd
+        .get("total_balance")
+        .and_then(cents_from_value)
+        .ok_or_else(|| failed("the USD total is not a number".to_string()))?;
 
-    Ok(Quota::Balance { cents, available })
-}
-
-/// A key is pasted into a curl config file, so anything that could end the line
-/// or the quoted string would let the key inject config. Such a key is refused.
-fn check_key(key: &str) -> Result<(), ProbeError> {
-    if key.is_empty() {
-        return Err(failed("the DeepSeek key is empty"));
-    }
-    if key.starts_with('!') {
-        return Err(ProbeError::Notice(COMMAND_KEY_NOTICE.to_string()));
-    }
-    if key
-        .chars()
-        .any(|c| c == '"' || c == '\\' || c.is_control() || c == '\u{7f}')
-    {
-        return Err(failed(
-            "the DeepSeek key has characters that cannot be used",
-        ));
-    }
-    Ok(())
-}
-
-fn read_key(home: &Path) -> Result<String, ProbeError> {
-    let path = home.join(".pi/agent/auth.json");
-    let bytes = std::fs::read(&path).map_err(|_| failed("no DeepSeek key in Pi's auth.json"))?;
-    let value: Value =
-        serde_json::from_slice(&bytes).map_err(|_| failed("Pi's auth.json is not readable"))?;
-    let key = value
-        .get("deepseek")
-        .and_then(|entry| entry.get("key"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| failed("no DeepSeek key in Pi's auth.json"))?;
-    check_key(key)?;
-    Ok(key.to_string())
+    Ok(Quota::Credits(Credits::prepaid_usd(cents, available)))
 }
 
 pub fn spec(home: &Path, env: &ProbeEnv) -> Result<ProbeSpec, ProbeError> {
-    let key = read_key(home)?;
-    // The key travels on stdin so it never appears in the process list.
-    // -q first: curl also reads ~/.curlrc before its arguments, and a proxy or
-    // url setting there would receive the key. -q is only honoured first.
-    let config = format!(
-        "silent\nshow-error\nfail\nmax-time = 15\nproto = \"=https\"\nmax-redirs = 0\nurl = \"{URL}\"\nheader = \"Authorization: Bearer {key}\"\n"
-    );
-    Ok(ProbeSpec {
-        program: PathBuf::from("/usr/bin/curl"),
-        args: vec![
-            OsString::from("-q"),
-            OsString::from("-K"),
-            OsString::from("-"),
-        ],
-        env: vec![(OsString::from("HOME"), env.home.as_os_str().to_os_string())],
-        work_dir: env.work_dir.clone(),
-        input: ProbeInput::Bytes(config.into_bytes()),
-        timeout: TIMEOUT,
-    })
+    balance::spec("DeepSeek", "deepseek", URL, home, env)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vendors::balance::cents_from_text as cents;
 
     fn fixture(name: &str) -> Vec<u8> {
         std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/").to_string() + name)
             .unwrap()
     }
 
-    fn temp_home(tag: &str) -> PathBuf {
+    fn temp_home(tag: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -168,17 +82,11 @@ mod tests {
     fn real_output_is_read() {
         assert_eq!(
             parse(&fixture("deepseek.json")).unwrap(),
-            Quota::Balance {
-                cents: 301,
-                available: true
-            }
+            Quota::Credits(Credits::prepaid_usd(301, true))
         );
         assert_eq!(
             parse(&fixture("deepseek-low.json")).unwrap(),
-            Quota::Balance {
-                cents: 42,
-                available: false
-            }
+            Quota::Credits(Credits::prepaid_usd(42, false))
         );
     }
 
@@ -196,30 +104,34 @@ mod tests {
     }
 
     #[test]
-    fn cents_are_truncated_not_rounded() {
-        assert_eq!(cents_from_text("3.01"), Some(301));
-        assert_eq!(cents_from_text("0"), Some(0));
-        assert_eq!(cents_from_text("0.4"), Some(40));
-        assert_eq!(cents_from_text("0.099"), Some(9));
-        assert_eq!(cents_from_text("3.0199"), Some(301));
-        assert_eq!(cents_from_text("12"), Some(1200));
-        assert_eq!(cents_from_text("-2.50"), Some(0));
-        assert_eq!(cents_from_text("-0.01"), Some(0));
-        assert_eq!(cents_from_text(" 3.01 "), Some(301));
-        assert_eq!(cents_from_text("abc"), None);
-        assert_eq!(cents_from_text("3.0x"), None);
-        assert_eq!(cents_from_text("3."), Some(300));
+    fn a_number_or_a_string_balance_both_read() {
+        let number = br#"{"is_available":true,"balance_infos":[
+            {"currency":"USD","total_balance":3.01}]}"#;
+        assert_eq!(
+            parse(number).unwrap(),
+            Quota::Credits(Credits::prepaid_usd(301, true))
+        );
+        let exponent = br#"{"is_available":true,"balance_infos":[
+            {"currency":"USD","total_balance":1e-5}]}"#;
+        assert_eq!(
+            parse(exponent).unwrap(),
+            Quota::Credits(Credits::prepaid_usd(0, true))
+        );
     }
 
     #[test]
-    fn text_without_a_digit_is_not_a_number() {
-        assert_eq!(cents_from_text(""), None);
-        assert_eq!(cents_from_text("-"), None);
-        assert_eq!(cents_from_text("-."), None);
-        assert_eq!(cents_from_text("."), None);
-        // A negative amount with a digit is a real (spent through) balance.
-        assert_eq!(cents_from_text("-.5"), Some(0));
-        assert_eq!(cents_from_text("-3"), Some(0));
+    fn cents_are_truncated_not_rounded() {
+        assert_eq!(cents("3.01"), Some(301));
+        assert_eq!(cents("0"), Some(0));
+        assert_eq!(cents("0.4"), Some(40));
+        assert_eq!(cents("0.099"), Some(9));
+        assert_eq!(cents("3.0199"), Some(301));
+        assert_eq!(cents("12"), Some(1200));
+        assert_eq!(cents("-2.50"), Some(0));
+        assert_eq!(cents(" 3.01 "), Some(301));
+        assert_eq!(cents("abc"), None);
+        assert_eq!(cents("3.0x"), None);
+        assert_eq!(cents("3."), Some(300));
     }
 
     #[test]
@@ -258,37 +170,23 @@ mod tests {
         let home = temp_home("key");
         write_auth(&home, "sk-test-123");
         let probe = spec(&home, &env(&home)).unwrap();
-        assert_eq!(probe.program, PathBuf::from("/usr/bin/curl"));
-        assert_eq!(
-            probe.args,
-            vec![
-                OsString::from("-q"),
-                OsString::from("-K"),
-                OsString::from("-")
-            ]
-        );
+        assert_eq!(probe.program, std::path::PathBuf::from("/usr/bin/curl"));
         for (_, value) in &probe.env {
             assert!(!value.to_string_lossy().contains("sk-test-123"));
         }
         for arg in &probe.args {
             assert!(!arg.to_string_lossy().contains("sk-test-123"));
         }
-        let config = match &probe.input {
-            ProbeInput::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-            _ => panic!("curl config must be written to stdin"),
+        let crate::probe::ProbeInput::Bytes(bytes) = &probe.input else {
+            panic!("curl config must be written to stdin");
         };
+        let config = String::from_utf8_lossy(bytes).into_owned();
         assert!(config.contains("sk-test-123"), "the key reaches curl");
         assert!(config.contains(URL));
         assert!(config.contains("fail"), "HTTP errors must fail");
-        assert!(config.contains("max-time"), "curl needs a timeout");
-        assert!(
-            config.contains("proto = \"=https\""),
-            "the transfer must be https"
-        );
-        assert!(
-            config.contains("max-redirs = 0"),
-            "no redirect may carry the key"
-        );
+        assert!(config.contains("max-time = 10"), "curl needs a timeout");
+        assert!(config.contains("proto = \"=https\""));
+        assert!(config.contains("max-redirs = 0"));
         assert!(config.contains("header = \"Authorization: Bearer sk-test-123\""));
         let _ = std::fs::remove_dir_all(&home);
     }

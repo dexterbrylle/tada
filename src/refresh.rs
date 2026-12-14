@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::detect::{self, Installed};
 use crate::model::{ProbeError, Quota, Reading, Row, Vendor};
 use crate::probe::{self, ProbeEnv};
-use crate::vendors::{antigravity, claude, codex, deepseek};
+use crate::vendors::{antigravity, claude, codex, deepseek, moonshot};
 
 pub enum Trigger {
     Launch,
@@ -128,9 +128,16 @@ impl Refresher {
     }
 }
 
+fn not_supported(vendor: Vendor) -> ProbeError {
+    ProbeError::Failed(format!("{} is not supported", vendor.name()))
+}
+
 fn probe_vendor(item: &Installed, env: &ProbeEnv) -> Result<Reading, ProbeError> {
+    if matches!(item.vendor, Vendor::OpenCode | Vendor::Omp | Vendor::Kimi) {
+        return Err(not_supported(item.vendor));
+    }
     let program = match item.vendor {
-        Vendor::DeepSeek => None,
+        Vendor::DeepSeek | Vendor::Moonshot => None,
         _ => Some(item.program.clone().ok_or_else(|| {
             ProbeError::Failed(format!("{} is not installed", item.vendor.name()))
         })?),
@@ -140,6 +147,8 @@ fn probe_vendor(item: &Installed, env: &ProbeEnv) -> Result<Reading, ProbeError>
         Vendor::Codex => codex::spec(program.as_deref().unwrap(), env),
         Vendor::Antigravity => antigravity::spec(program.as_deref().unwrap(), env),
         Vendor::DeepSeek => deepseek::spec(&env.home, env)?,
+        Vendor::Moonshot => moonshot::spec(&env.home, env)?,
+        Vendor::OpenCode | Vendor::Omp | Vendor::Kimi => unreachable!("refused above"),
     };
     let bytes = probe::run(&spec)?;
     let quota = match item.vendor {
@@ -147,6 +156,8 @@ fn probe_vendor(item: &Installed, env: &ProbeEnv) -> Result<Reading, ProbeError>
         Vendor::Codex => codex::parse(&bytes)?,
         Vendor::Antigravity => antigravity::parse(&bytes)?,
         Vendor::DeepSeek => deepseek::parse(&bytes)?,
+        Vendor::Moonshot => moonshot::parse(&bytes)?,
+        Vendor::OpenCode | Vendor::Omp | Vendor::Kimi => unreachable!("refused above"),
     };
     let read_at = match item.vendor {
         // A saved fetch time only dates a plan reading. An API key has no plan
@@ -256,6 +267,7 @@ mod tests {
                     }],
                 }],
                 reset_credit: None,
+                extra_credits: None,
             },
             read_at: SystemTime::now(),
         }
