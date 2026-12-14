@@ -148,7 +148,7 @@ fn probe_vendor(item: &Installed, env: &ProbeEnv) -> Result<Reading, ProbeError>
         Vendor::Antigravity => antigravity::spec(program.as_deref().unwrap(), env),
         Vendor::DeepSeek => deepseek::spec(&env.home, env)?,
         Vendor::Moonshot => moonshot::spec(&env.home, env)?,
-        Vendor::OpenCode | Vendor::Omp | Vendor::Kimi => return Err(not_supported(item.vendor)),
+        Vendor::OpenCode | Vendor::Omp | Vendor::Kimi => unreachable!("refused above"),
     };
     let bytes = probe::run(&spec)?;
     let quota = match item.vendor {
@@ -157,7 +157,7 @@ fn probe_vendor(item: &Installed, env: &ProbeEnv) -> Result<Reading, ProbeError>
         Vendor::Antigravity => antigravity::parse(&bytes)?,
         Vendor::DeepSeek => deepseek::parse(&bytes)?,
         Vendor::Moonshot => moonshot::parse(&bytes)?,
-        Vendor::OpenCode | Vendor::Omp | Vendor::Kimi => return Err(not_supported(item.vendor)),
+        Vendor::OpenCode | Vendor::Omp | Vendor::Kimi => unreachable!("refused above"),
     };
     let read_at = match item.vendor {
         // A saved fetch time only dates a plan reading. An API key has no plan
