@@ -421,6 +421,45 @@ fn an_uncapped_vendor_that_is_not_deepseek_keeps_the_orb_and_red_ring() {
     });
 }
 
+/// A reading over an hour old draws the stub gauge, whose number is tertiary
+/// ink whatever its value: a stale credit is grey, never red.
+#[test]
+fn a_stale_credit_number_is_grey_and_not_red() {
+    everywhere(|theme| {
+        let shapes = [
+            ("$5.00 uncapped", Credits::prepaid_usd(500, true)),
+            ("$0.50 uncapped", Credits::prepaid_usd(50, true)),
+            ("50% capped", capped(2500, 5000)),
+            ("5% capped", capped(250, 5000)),
+        ];
+        // Same ink as the number of a stale plan vendor in this theme.
+        let reference = shoot(
+            &[row(Vendor::Claude, plan(50, 50), NOW - 3601)],
+            &Preview::default(),
+            theme,
+        );
+        let grey = gauge_number(&reference, theme, Vendor::Claude)[0];
+        // A fresh healthy balance is primary ink, and must look different.
+        let fresh = shoot(
+            &[of(Vendor::OpenCode, Quota::Credits(Credits::prepaid_usd(500, true)))],
+            &Preview::default(),
+            theme,
+        );
+        let strong = gauge_number(&fresh, theme, Vendor::OpenCode)[0];
+        assert!(
+            diff(grey, strong) > 8.0,
+            "stale plan {grey:?} against fresh balance {strong:?} {theme:?}"
+        );
+        for (what, credits) in shapes {
+            let stale = row(Vendor::OpenCode, Quota::Credits(credits), NOW - 3601);
+            let shot = shoot(&[stale], &Preview::default(), theme);
+            let number = gauge_number(&shot, theme, Vendor::OpenCode);
+            assert_neutral(&number, &format!("{what} {theme:?}"));
+            assert_px(number[0], grey, 2.0, &format!("{what} {theme:?}"));
+        }
+    });
+}
+
 fn plan_with(extra: Option<Credits>) -> Row {
     of(
         Vendor::Claude,

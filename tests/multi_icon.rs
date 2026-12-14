@@ -235,7 +235,8 @@ fn vendors_without_plan_limits_do_not_count_towards_five() {
     assert_eq!(of(&rows), [Bar(80), Bar(70), Dot]);
 }
 
-/// Every mix of readings the strip can hold, over five to eight vendors.
+/// Every mix of readings the strip can hold: five to eight visible vendors,
+/// over fresh, stale and unread rows and both kinds of credit.
 fn mixes() -> Vec<Vec<Row>> {
     let mut out = Vec::new();
     for n in 5..=8 {
@@ -244,25 +245,34 @@ fn mixes() -> Vec<Vec<Row>> {
             Vendor::ALL[..n]
                 .iter()
                 .enumerate()
-                .map(|(i, v)| match i % 4 {
+                .map(|(i, v)| match i % 5 {
                     0 => plan_row(*v, 50),
-                    1 => plan_row(*v, 5),
+                    1 => credit_row(*v, capped(0, 5000)),
                     2 => row(*v, percent(50), NOW - 3601),
+                    3 => credit_row(*v, uncapped(99)),
                     _ => unread(*v),
                 })
                 .collect(),
         );
-        out.push(
-            Vendor::ALL[..n]
+    }
+    // Rows without plan limits take no slot, so they sit on top of five to
+    // seven visible vendors rather than counting towards the five.
+    for visible in 5..=7 {
+        let mut rows: Vec<Row> = Vendor::ALL[..visible]
+            .iter()
+            .enumerate()
+            .map(|(i, v)| match i % 3 {
+                0 => plan_row(*v, 50),
+                1 => credit_row(*v, capped(0, 5000)),
+                _ => unread(*v),
+            })
+            .collect();
+        rows.extend(
+            Vendor::ALL[visible..]
                 .iter()
-                .enumerate()
-                .map(|(i, v)| match i % 3 {
-                    0 => credit_row(*v, capped(0, 5000)),
-                    1 => row(*v, Quota::NoPlanLimits, NOW),
-                    _ => credit_row(*v, uncapped(99)),
-                })
-                .collect(),
+                .map(|v| row(*v, Quota::NoPlanLimits, NOW)),
         );
+        out.push(rows);
     }
     out
 }
@@ -270,6 +280,18 @@ fn mixes() -> Vec<Vec<Row>> {
 #[test]
 fn the_width_never_exceeds_twenty_points() {
     for rows in mixes() {
+        let visible = rows
+            .iter()
+            .filter(|r| {
+                r.last_good
+                    .as_ref()
+                    .is_none_or(|reading| reading.quota != Quota::NoPlanLimits)
+            })
+            .count();
+        assert!(
+            (5..=8).contains(&visible),
+            "{visible} visible vendors: {rows:?}"
+        );
         let slots = slots(&rows, at(NOW));
         assert!(slots.len() <= 4, "{slots:?}");
         let icon = layout(&slots);
