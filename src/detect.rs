@@ -33,9 +33,9 @@ fn find_program(search: &[PathBuf], name: &str) -> Option<PathBuf> {
         .find(|candidate| executable_file(candidate))
 }
 
-/// Pi stores its credentials in `~/.pi/agent/auth.json`. Only existence of the
-/// DeepSeek entry matters here; the file is parsed again by the DeepSeek probe.
-fn pi_has_deepseek(home: &Path) -> bool {
+/// Pi stores its credentials in `~/.pi/agent/auth.json`. Only the existence of
+/// the provider's object matters here; the file is parsed again by the probe.
+fn pi_has_provider(home: &Path, provider: &str) -> bool {
     let bytes = std::fs::read(home.join(".pi/agent/auth.json"));
     let Ok(bytes) = bytes else {
         return false;
@@ -44,7 +44,7 @@ fn pi_has_deepseek(home: &Path) -> bool {
         return false;
     };
     value
-        .get("deepseek")
+        .get(provider)
         .map(serde_json::Value::is_object)
         .unwrap_or(false)
 }
@@ -61,8 +61,13 @@ pub fn detect(
             Vendor::Claude => ("claude", home.join(".claude")),
             Vendor::Codex => ("codex", home.join(".codex/auth.json")),
             Vendor::Antigravity => ("agy", home.join(".gemini/antigravity-cli")),
-            Vendor::DeepSeek => {
-                if pi_has_deepseek(home) {
+            Vendor::DeepSeek | Vendor::Moonshot => {
+                let provider = if vendor == Vendor::DeepSeek {
+                    "deepseek"
+                } else {
+                    "moonshotai"
+                };
+                if pi_has_provider(home, provider) {
                     installed.push(Installed {
                         vendor,
                         program: None,
@@ -71,7 +76,7 @@ pub fn detect(
                 continue;
             }
             // Not probed on this machine: they exist in the model only.
-            Vendor::OpenCode | Vendor::Omp | Vendor::Kimi | Vendor::Moonshot => continue,
+            Vendor::OpenCode | Vendor::Omp | Vendor::Kimi => continue,
         };
 
         // The setup marker comes first: a vendor that was never set up costs no
@@ -492,6 +497,25 @@ mod tests {
             detect(&home, &[], &no_shell),
             vec![Installed {
                 vendor: Vendor::DeepSeek,
+                program: None,
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn moonshot_comes_from_pis_auth_file() {
+        let home = temp_home("moonshot");
+        std::fs::create_dir_all(home.join(".pi/agent")).unwrap();
+        std::fs::write(
+            home.join(".pi/agent/auth.json"),
+            br#"{"openai-codex":{"access":"x"},"moonshotai":{"key":"sk-test"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect(&home, &[], &no_shell),
+            vec![Installed {
+                vendor: Vendor::Moonshot,
                 program: None,
             }]
         );
