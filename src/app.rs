@@ -304,7 +304,10 @@ impl State {
                 .setAccessibilityLabel(Some(&NSString::from_str(&label)));
             self.accessibility_label = label;
         }
-        self.update_menu(mtm, now);
+        // menuNeedsUpdate refreshes the contents before the menu opens.
+        if self.open {
+            self.update_menu(mtm, now);
+        }
     }
 
     fn update_menu(&mut self, mtm: MainThreadMarker, now: SystemTime) {

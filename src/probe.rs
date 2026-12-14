@@ -130,6 +130,16 @@ fn base_env(home: &OsStr, program: &Path) -> Vec<(OsString, OsString)> {
     ] {
         dirs.push(PathBuf::from(dir));
     }
+    if let Ok(target) = std::fs::canonicalize(program) {
+        if let Some(parent) = target.parent() {
+            if !dirs
+                .iter()
+                .any(|dir| std::fs::canonicalize(dir).is_ok_and(|dir| dir == parent))
+            {
+                dirs.push(parent.to_path_buf());
+            }
+        }
+    }
     let path = dirs
         .iter()
         .map(|dir| dir.to_string_lossy().into_owned())
@@ -411,6 +421,7 @@ pub fn run(spec: &ProbeSpec) -> Result<Vec<u8>, ProbeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -434,6 +445,78 @@ mod tests {
             input,
             timeout: Duration::from_secs(5),
         }
+    }
+
+    fn original_path(home: &Path, bin: &Path) -> String {
+        format!(
+            "{}:{}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            bin.display(),
+            home.join(".local/bin").display()
+        )
+    }
+
+    #[test]
+    fn a_symlinked_program_finds_a_helper_beside_its_target() {
+        let home = temp_dir("symlink-runtime");
+        let bin = home.join("bin");
+        let runtime_bin = home.join("runtime/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&runtime_bin).unwrap();
+
+        let target = runtime_bin.join("wrapper");
+        let helper = runtime_bin.join("fake-runtime");
+        std::fs::write(&target, "#!/usr/bin/env fake-runtime\n").unwrap();
+        std::fs::write(&helper, "#!/bin/sh\nprintf 'runtime ran\\n%s' \"$PATH\"\n").unwrap();
+        for program in [&target, &helper] {
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let wrapper = bin.join("wrapper");
+        symlink(&target, &wrapper).unwrap();
+
+        let spec = make_spec(wrapper.to_str().unwrap(), &[], ProbeInput::Null, &home);
+        let expected = format!(
+            "runtime ran\n{}:{}",
+            original_path(&home, &bin),
+            runtime_bin.canonicalize().unwrap().display()
+        );
+        assert_eq!(run(&spec).unwrap(), expected.as_bytes());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_plain_program_keeps_the_exact_path() {
+        let dir = temp_dir("plain-path");
+        let home = dir.join("home");
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+
+        let target = home.join(".local/bin/wrapper");
+        std::fs::write(bin.join("plain"), "#!/bin/sh\n").unwrap();
+        std::fs::write(&target, "#!/bin/sh\n").unwrap();
+        symlink(&target, bin.join("linked")).unwrap();
+
+        let canonical_home = home.canonicalize().unwrap();
+        let alias = if let Ok(suffix) = canonical_home.strip_prefix("/private/var") {
+            Path::new("/var").join(suffix)
+        } else {
+            // Also exercise a directory alias when TMPDIR is outside /var.
+            let alias = dir.join("alias");
+            symlink(&canonical_home, &alias).unwrap();
+            alias
+        };
+        for home in [canonical_home, alias] {
+            let bin = home.join("bin");
+            let expected = original_path(&home, &bin);
+            for name in ["plain", "linked", "missing"] {
+                let (_, path) = base_env(home.as_os_str(), &bin.join(name))
+                    .into_iter()
+                    .find(|(key, _)| key == "PATH")
+                    .unwrap();
+                assert_eq!(path, expected.as_str());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
