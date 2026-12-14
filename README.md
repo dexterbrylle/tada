@@ -1,14 +1,16 @@
 # Tada
 
 A macOS menu bar app, written in Rust, that shows how much quota is left for each AI coding
-tool installed on this Mac: one small bar per tool, in the order Claude, Codex, Antigravity,
-DeepSeek, Moonshot. With five or more tools the icon shows three bars and one summary mark, and
-the menu wraps its gauges onto a second row.
+tool installed on this Mac: one small mark per tool, in the order Claude, Codex, Antigravity,
+DeepSeek, Moonshot. A plan is a bar, a prepaid balance is a dot. With five or more tools the icon
+shows up to three bars and one summary mark, and the menu wraps its gauges onto a second row.
 
-It runs the tools' own command line programs and reads their output. It never reads, stores
-or sends their tokens, and it never calls their servers itself. The only secrets it handles are
-two prepaid API keys from `~/.pi/agent/auth.json`: the DeepSeek key, which goes only to
-`api.deepseek.com`, and the Moonshot key, which goes only to `api.moonshot.ai`.
+For Claude, Codex and Antigravity it runs the tool's own command line program and reads its
+output. It never reads, stores or sends their tokens, and it never calls their servers itself.
+DeepSeek and Moonshot have no such program, so it asks their balance pages with `curl`. The only
+secrets it handles are the two API keys for that, from `~/.pi/agent/auth.json`: the DeepSeek
+key, which goes only to `api.deepseek.com`, and the Moonshot key, which goes only to
+`api.moonshot.ai`.
 
 The data model and the menu also know OpenCode, OMP and Kimi, but Tada does not look for them yet:
 no working reply from any of the three has been captured.
