@@ -35,7 +35,7 @@ fn week() -> Window {
 
 fn split(q: Result<Quota, ProbeError>) -> (Vec<Window>, Option<ResetCredit>) {
     match q {
-        Ok(Quota::Pools { pools, reset_credit }) => {
+        Ok(Quota::Pools { pools, reset_credit, .. }) => {
             assert_eq!(pools.len(), 1, "{pools:?}");
             (pools[0].windows.clone(), reset_credit)
         }

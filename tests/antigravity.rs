@@ -14,7 +14,11 @@ const DISABLED: &[u8] = include_bytes!("fixtures/antigravity-disabled.json");
 
 fn split(q: Result<Quota, ProbeError>) -> Vec<Pool> {
     match q {
-        Ok(Quota::Pools { pools, reset_credit: None }) => pools,
+        Ok(Quota::Pools {
+            pools,
+            reset_credit: None,
+            ..
+        }) => pools,
         other => panic!("expected pools, got {other:?}"),
     }
 }

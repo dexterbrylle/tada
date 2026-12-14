@@ -49,6 +49,49 @@ pub fn gauge_columns(n: usize) -> Vec<(f64, f64)> {
     (0..n).map(|i| (12.0 + i as f64 * width, width)).collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GaugeCell {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// The strip height and every gauge cell, for a top-left origin.
+pub fn gauge_grid(n: usize) -> (f64, Vec<GaugeCell>) {
+    if n == 0 {
+        return (0.0, Vec::new());
+    }
+    if n <= 4 {
+        let cells = gauge_columns(n)
+            .into_iter()
+            .map(|(x, width)| GaugeCell {
+                x,
+                y: 0.0,
+                width,
+                height: GAUGE_HEIGHT,
+            })
+            .collect();
+        return (GAUGE_HEIGHT, cells);
+    }
+    let rows = n.div_ceil(4);
+    let mut cells = Vec::with_capacity(n);
+    for r in 0..rows {
+        let count = (n - r * 4).min(4);
+        let start = 12.0 + (312.0 - count as f64 * 78.0) / 2.0;
+        for i in 0..count {
+            cells.push(GaugeCell {
+                x: start + i as f64 * 78.0,
+                y: r as f64 * 116.0,
+                width: 78.0,
+                height: 112.0,
+            });
+        }
+    }
+    let strip = rows as f64 * 112.0 + (rows as f64 - 1.0) * 4.0;
+    (strip, cells)
+}
+
 pub fn value_text(pct: u8) -> String {
     if pct == 0 {
         "Used up".into()
@@ -734,7 +777,7 @@ fn gauge(row: &Row, now: SystemTime, slot: Slot, width: f64) -> Content {
         ..Content::default()
     };
     let value = match row.last_good.as_ref().map(|reading| &reading.quota) {
-        Some(Quota::Balance { cents, .. }) => model::balance_text(*cents),
+        Some(Quota::Credits(c)) => model::money_text(c.remaining_cents, c.currency),
         Some(quota) => {
             model::vendor_value(quota).map_or_else(|| "–".into(), |pct| format!("{pct}%"))
         }
@@ -863,7 +906,16 @@ fn vendor_content(row: &Row, now: SystemTime, spinning: bool) -> Content {
     let semibold = unsafe { NSFontWeightSemibold };
     let name = row.vendor.name();
     let quota = row.last_good.as_ref().map(|reading| &reading.quota);
-    let title_height = if matches!(quota, Some(Quota::Balance { .. } | Quota::NoPlanLimits)) {
+    let title_height = if matches!(
+        quota,
+        Some(
+            Quota::NoPlanLimits
+                | Quota::Credits(model::Credits {
+                    limit_cents: None,
+                    ..
+                })
+        )
+    ) {
         22.0
     } else {
         18.0
@@ -890,6 +942,7 @@ fn vendor_content(row: &Row, now: SystemTime, spinning: bool) -> Content {
         Some(Quota::Pools {
             pools,
             reset_credit,
+            ..
         }) => {
             top += 4.0;
             for (index, pool) in pools.iter().enumerate() {
@@ -930,13 +983,20 @@ fn vendor_content(row: &Row, now: SystemTime, spinning: bool) -> Content {
                 top += 16.0;
             }
         }
-        Some(Quota::Balance { cents, available }) => {
-            let ink = if model::is_low_balance(*cents, *available) {
+        Some(Quota::Credits(c)) => {
+            let ink = if model::is_low_credits(c) {
                 Ink::Red
             } else {
                 Ink::Primary
             };
-            let value = format!("{} left", model::balance_text(*cents));
+            let value = match c.limit_cents {
+                Some(limit) => format!(
+                    "{} of {} left",
+                    model::money_text(c.remaining_cents, c.currency),
+                    model::money_text(limit, c.currency)
+                ),
+                None => format!("{} left", model::money_text(c.remaining_cents, c.currency)),
+            };
             let right = if spinning { 298.0 } else { 320.0 };
             content.text(
                 &value,
@@ -1735,10 +1795,7 @@ mod tests {
     }
 
     fn balance() -> Quota {
-        Quota::Balance {
-            cents: 301,
-            available: true,
-        }
+        Quota::Credits(model::Credits::prepaid_usd(301, true))
     }
 
     fn plans() -> Quota {
@@ -1753,6 +1810,7 @@ mod tests {
                 }],
             }],
             reset_credit: None,
+            extra_credits: None,
         }
     }
 
@@ -2050,5 +2108,56 @@ mod tests {
         assert_eq!(gauge_fill_height(100), 44.0);
         assert_eq!(value_text(0), "Used up");
         assert_eq!(value_text(97), "97%");
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn gauge_grid_rows_of_four() {
+        assert_eq!(gauge_grid(0), (0.0, Vec::new()));
+
+        for n in 1..=4 {
+            let (height, cells) = gauge_grid(n);
+            assert_eq!(height, GAUGE_HEIGHT);
+            let want: Vec<GaugeCell> = gauge_columns(n)
+                .into_iter()
+                .map(|(x, width)| GaugeCell {
+                    x,
+                    y: 0.0,
+                    width,
+                    height: 116.0,
+                })
+                .collect();
+            assert_eq!(cells, want, "{n}");
+        }
+
+        // Two rows: four cells, then the remainder centred.
+        for (n, second) in [
+            (5, vec![129.0]),
+            (6, vec![90.0, 168.0]),
+            (7, vec![51.0, 129.0, 207.0]),
+            (8, vec![12.0, 90.0, 168.0, 246.0]),
+        ] {
+            let (height, cells) = gauge_grid(n);
+            assert!(close(height, 228.0), "{n}: {height}");
+            assert_eq!(cells.len(), n);
+            for (i, cell) in cells[..4].iter().enumerate() {
+                assert!(close(cell.x, 12.0 + i as f64 * 78.0), "{n}: {i} {cell:?}");
+                assert!(close(cell.y, 0.0) && close(cell.width, 78.0) && close(cell.height, 112.0));
+            }
+            for (i, cell) in cells[4..].iter().enumerate() {
+                assert!(close(cell.x, second[i]), "{n}: {i} {cell:?}");
+                assert!(
+                    close(cell.y, 116.0) && close(cell.width, 78.0) && close(cell.height, 112.0)
+                );
+            }
+        }
+
+        // Three rows: height grows by 116 per extra row.
+        let (height, cells) = gauge_grid(9);
+        assert!(close(height, 344.0), "{height}");
+        assert!(close(cells[8].y, 232.0) && close(cells[8].height, 112.0));
     }
 }

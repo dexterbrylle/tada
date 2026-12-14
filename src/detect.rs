@@ -70,6 +70,8 @@ pub fn detect(
                 }
                 continue;
             }
+            // Not probed on this machine: they exist in the model only.
+            Vendor::OpenCode | Vendor::Omp | Vendor::Kimi | Vendor::Moonshot => continue,
         };
 
         // The setup marker comes first: a vendor that was never set up costs no
@@ -518,7 +520,15 @@ mod tests {
             .into_iter()
             .map(|item| item.vendor)
             .collect();
-        assert_eq!(vendors, Vendor::ALL.to_vec());
+        assert_eq!(
+            vendors,
+            vec![
+                Vendor::Claude,
+                Vendor::Codex,
+                Vendor::Antigravity,
+                Vendor::DeepSeek
+            ]
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 

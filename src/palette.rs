@@ -25,6 +25,14 @@ const DEEPSEEK_DARK: Rgb = Rgb(0x4D, 0x89, 0xFF);
 const DEEPSEEK_LIGHT: Rgb = Rgb(0x34, 0x6E, 0xEB);
 const ANTIGRAVITY_DARK: Rgb = Rgb(0x7A, 0x7E, 0xFF);
 const ANTIGRAVITY_LIGHT: Rgb = Rgb(0x63, 0x66, 0xF1);
+const OPENCODE_DARK: Rgb = Rgb(0xF2, 0xB8, 0x4B);
+const OPENCODE_LIGHT: Rgb = Rgb(0xC9, 0x8A, 0x1A);
+const OMP_DARK: Rgb = Rgb(0x38, 0xC8, 0xD4);
+const OMP_LIGHT: Rgb = Rgb(0x16, 0x9A, 0xA6);
+const KIMI_DARK: Rgb = Rgb(0xC0, 0x7B, 0xFF);
+const KIMI_LIGHT: Rgb = Rgb(0x9A, 0x52, 0xE8);
+const MOONSHOT_DARK: Rgb = Rgb(0xE6, 0x6B, 0xA8);
+const MOONSHOT_LIGHT: Rgb = Rgb(0xCC, 0x4B, 0x8C);
 
 fn solid(vendor: Vendor, dark: bool) -> Rgb {
     match (vendor, dark) {
@@ -36,6 +44,14 @@ fn solid(vendor: Vendor, dark: bool) -> Rgb {
         (Vendor::DeepSeek, false) => DEEPSEEK_LIGHT,
         (Vendor::Antigravity, true) => ANTIGRAVITY_DARK,
         (Vendor::Antigravity, false) => ANTIGRAVITY_LIGHT,
+        (Vendor::OpenCode, true) => OPENCODE_DARK,
+        (Vendor::OpenCode, false) => OPENCODE_LIGHT,
+        (Vendor::Omp, true) => OMP_DARK,
+        (Vendor::Omp, false) => OMP_LIGHT,
+        (Vendor::Kimi, true) => KIMI_DARK,
+        (Vendor::Kimi, false) => KIMI_LIGHT,
+        (Vendor::Moonshot, true) => MOONSHOT_DARK,
+        (Vendor::Moonshot, false) => MOONSHOT_LIGHT,
     }
 }
 
@@ -141,6 +157,31 @@ mod tests {
     fn antigravity_accent_is_the_iris_midpoint() {
         assert_eq!(accent(Vendor::Antigravity, true), Rgb(0x7A, 0x7E, 0xFF));
         assert_eq!(accent(Vendor::Antigravity, false), Rgb(0x63, 0x66, 0xF1));
+    }
+
+    #[test]
+    fn the_new_vendors_have_one_solid_stop_each() {
+        for vendor in [
+            Vendor::OpenCode,
+            Vendor::Omp,
+            Vendor::Kimi,
+            Vendor::Moonshot,
+        ] {
+            for dark in [false, true] {
+                assert_eq!(
+                    fill_stops(vendor, Meter::Gauge, dark),
+                    vec![(0.0, accent(vendor, dark))]
+                );
+            }
+        }
+        assert_eq!(accent(Vendor::OpenCode, true), Rgb(0xF2, 0xB8, 0x4B));
+        assert_eq!(accent(Vendor::OpenCode, false), Rgb(0xC9, 0x8A, 0x1A));
+        assert_eq!(accent(Vendor::Omp, true), Rgb(0x38, 0xC8, 0xD4));
+        assert_eq!(accent(Vendor::Omp, false), Rgb(0x16, 0x9A, 0xA6));
+        assert_eq!(accent(Vendor::Kimi, true), Rgb(0xC0, 0x7B, 0xFF));
+        assert_eq!(accent(Vendor::Kimi, false), Rgb(0x9A, 0x52, 0xE8));
+        assert_eq!(accent(Vendor::Moonshot, true), Rgb(0xE6, 0x6B, 0xA8));
+        assert_eq!(accent(Vendor::Moonshot, false), Rgb(0xCC, 0x4B, 0x8C));
     }
 
     #[test]

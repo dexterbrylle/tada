@@ -128,6 +128,7 @@ pub fn parse(bytes: &[u8]) -> Result<Quota, ProbeError> {
     Ok(Quota::Pools {
         pools,
         reset_credit: None,
+        extra_credits: None,
     })
 }
 

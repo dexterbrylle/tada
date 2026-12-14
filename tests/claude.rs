@@ -48,7 +48,11 @@ fn run(result: &str) -> Result<Quota, ProbeError> {
 
 fn windows(q: Result<Quota, ProbeError>) -> Vec<Window> {
     match q {
-        Ok(Quota::Pools { pools, reset_credit: None }) => {
+        Ok(Quota::Pools {
+            pools,
+            reset_credit: None,
+            ..
+        }) => {
             pools.into_iter().flat_map(|p| p.windows).collect()
         }
         other => panic!("expected pools, got {other:?}"),

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::model::{balance_text, error_line, Quota, Row};
+use crate::model::{credits_note, error_line, money_text, Quota, Row};
 use crate::refresh::{self, Event, Refresher, Trigger};
 use crate::timefmt::{credit_text, reset_text};
 
@@ -13,6 +13,7 @@ fn row_text(row: &Row, now: i64, out: &mut String) {
             Quota::Pools {
                 pools,
                 reset_credit,
+                extra_credits,
             } => {
                 for pool in pools {
                     if let Some(name) = &pool.name {
@@ -37,10 +38,28 @@ fn row_text(row: &Row, now: i64, out: &mut String) {
                 if let Some(credit) = reset_credit {
                     out.push_str(&format!("  {}\n", credit_text(credit)));
                 }
+                if let Some(credits) = extra_credits {
+                    out.push_str(&format!("  {}\n", credits_note(credits)));
+                }
             }
-            Quota::Balance { cents, available } => {
-                let state = if *available { "" } else { " (not available)" };
-                out.push_str(&format!("  {} left{state}\n", balance_text(*cents)));
+            Quota::Credits(c) => {
+                let state = if c.available { "" } else { " (not available)" };
+                let amount = money_text(c.remaining_cents, c.currency);
+                match c.limit_cents {
+                    Some(limit) => {
+                        let reset = reset_text(&c.resets, now);
+                        let suffix = if reset.is_empty() {
+                            String::new()
+                        } else {
+                            format!("  {reset}")
+                        };
+                        out.push_str(&format!(
+                            "  Credits  {amount} left of {}{state}{suffix}\n",
+                            money_text(limit, c.currency)
+                        ));
+                    }
+                    None => out.push_str(&format!("  {amount} left{state}\n")),
+                }
             }
             Quota::NoPlanLimits => out.push_str("  API key, no plan limits\n"),
         }
@@ -89,7 +108,8 @@ pub fn run(home: PathBuf) -> i32 {
 mod tests {
     use super::*;
     use crate::model::{
-        Label, Pool, ProbeError, Quota, Reading, Reset, ResetCredit, Vendor, Window,
+        CreditKind, Credits, Currency, Label, Pool, ProbeError, Quota, Reading, Reset, ResetCredit,
+        Vendor, Window,
     };
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -114,6 +134,7 @@ mod tests {
                         windows: vec![window(Label::FiveHour, 84), window(Label::Week, 97)],
                     }],
                     reset_credit: None,
+                    extra_credits: None,
                 },
                 read_at: UNIX_EPOCH + Duration::from_secs(1_799_989_000),
             }),
@@ -141,6 +162,7 @@ mod tests {
                             count: 2,
                             expires_at: Some(1_800_000_000),
                         }),
+                        extra_credits: None,
                     },
                     read_at: UNIX_EPOCH,
                 }),
@@ -157,10 +179,7 @@ mod tests {
             Row {
                 vendor: Vendor::DeepSeek,
                 last_good: Some(Reading {
-                    quota: Quota::Balance {
-                        cents: 42,
-                        available: false,
-                    },
+                    quota: Quota::Credits(Credits::prepaid_usd(42, false)),
                     read_at: UNIX_EPOCH,
                 }),
                 error: None,
@@ -172,5 +191,59 @@ mod tests {
         assert!(text.contains("API key, no plan limits"), "{text}");
         assert!(text.contains("$0.42 left (not available)"), "{text}");
         assert_eq!(report(&[], now), "No supported tools found.\n");
+    }
+
+    fn capped(remaining_cents: u32, available: bool, resets: Reset) -> Credits {
+        Credits {
+            remaining_cents,
+            limit_cents: Some(5000),
+            currency: Currency::Usd,
+            available,
+            resets,
+            kind: CreditKind::UsageCredits,
+        }
+    }
+
+    #[test]
+    fn the_report_covers_capped_credits_and_extra_credits() {
+        let now = 1_799_990_000;
+        let report_of = |quota| {
+            report(
+                &[Row {
+                    vendor: Vendor::OpenCode,
+                    last_good: Some(Reading {
+                        quota,
+                        read_at: UNIX_EPOCH,
+                    }),
+                    error: None,
+                }],
+                now,
+            )
+        };
+        assert!(
+            report_of(Quota::Credits(capped(3150, true, Reset::Unknown)))
+                .contains("  Credits  $31.50 left of $50.00\n")
+        );
+        assert!(
+            report_of(Quota::Credits(capped(3150, false, Reset::Unknown)))
+                .contains("  Credits  $31.50 left of $50.00 (not available)\n")
+        );
+        assert!(
+            report_of(Quota::Credits(capped(3150, true, Reset::At(now + 3600))))
+                .contains("  Credits  $31.50 left of $50.00  1h 00m\n")
+        );
+
+        let pools = Quota::Pools {
+            pools: vec![Pool {
+                name: None,
+                windows: vec![window(Label::FiveHour, 84)],
+            }],
+            reset_credit: None,
+            extra_credits: Some(Credits::prepaid_usd(1420, true)),
+        };
+        assert!(
+            report_of(pools).contains("Prepaid: $14.20 left"),
+            "extra credits line"
+        );
     }
 }

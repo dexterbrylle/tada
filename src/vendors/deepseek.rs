@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::model::{ProbeError, Quota};
+use crate::model::{Credits, ProbeError, Quota};
 use crate::probe::{ProbeEnv, ProbeInput, ProbeSpec, TIMEOUT};
 
 pub const URL: &str = "https://api.deepseek.com/user/balance";
@@ -68,7 +68,7 @@ pub fn parse(bytes: &[u8]) -> Result<Quota, ProbeError> {
     };
     let cents = cents_from_text(&text).ok_or_else(|| failed("the USD total is not a number"))?;
 
-    Ok(Quota::Balance { cents, available })
+    Ok(Quota::Credits(Credits::prepaid_usd(cents, available)))
 }
 
 /// A key is pasted into a curl config file, so anything that could end the line
@@ -168,17 +168,11 @@ mod tests {
     fn real_output_is_read() {
         assert_eq!(
             parse(&fixture("deepseek.json")).unwrap(),
-            Quota::Balance {
-                cents: 301,
-                available: true
-            }
+            Quota::Credits(Credits::prepaid_usd(301, true))
         );
         assert_eq!(
             parse(&fixture("deepseek-low.json")).unwrap(),
-            Quota::Balance {
-                cents: 42,
-                available: false
-            }
+            Quota::Credits(Credits::prepaid_usd(42, false))
         );
     }
 

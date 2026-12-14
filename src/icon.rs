@@ -26,10 +26,13 @@ pub(crate) fn slot(row: &Row, now: SystemTime) -> Option<Slot> {
         return Some(Slot::Stub);
     }
     Some(match &reading.quota {
-        Quota::Balance { cents, available } if model::is_low_balance(*cents, *available) => {
-            Slot::Ring
+        Quota::Credits(c) if c.limit_cents.is_none() => {
+            if model::is_low_credits(c) {
+                Slot::Ring
+            } else {
+                Slot::Dot
+            }
         }
-        Quota::Balance { .. } => Slot::Dot,
         quota => model::vendor_value(quota).map_or(Slot::Stub, Slot::Bar),
     })
 }

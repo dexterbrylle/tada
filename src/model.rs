@@ -7,19 +7,42 @@ pub enum Vendor {
     Claude,
     Codex,
     Antigravity,
+    OpenCode,
+    Omp,
+    Kimi,
     DeepSeek,
+    Moonshot,
 }
 
 impl Vendor {
-    pub const ALL: [Vendor; 4] = [Self::Claude, Self::Codex, Self::Antigravity, Self::DeepSeek];
+    pub const ALL: [Vendor; 8] = [
+        Self::Claude,
+        Self::Codex,
+        Self::Antigravity,
+        Self::OpenCode,
+        Self::Omp,
+        Self::Kimi,
+        Self::DeepSeek,
+        Self::Moonshot,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
             Self::Antigravity => "Antigravity",
+            Self::OpenCode => "OpenCode",
+            Self::Omp => "OMP",
+            Self::Kimi => "Kimi",
             Self::DeepSeek => "DeepSeek",
+            Self::Moonshot => "Moonshot",
         }
+    }
+
+    /// A vendor whose quota is a prepaid balance rather than a plan. Only used
+    /// to classify a row that has no reading yet.
+    pub fn is_prepaid(self) -> bool {
+        matches!(self, Self::DeepSeek | Self::Moonshot)
     }
 }
 
@@ -67,16 +90,50 @@ pub struct ResetCredit {
     pub expires_at: Option<i64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Currency {
+    Usd,
+    Cny,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreditKind {
+    Prepaid,
+    ApiCredits,
+    UsageCredits,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Credits {
+    pub remaining_cents: u32,
+    pub limit_cents: Option<u32>,
+    pub currency: Currency,
+    pub available: bool,
+    pub resets: Reset,
+    pub kind: CreditKind,
+}
+
+impl Credits {
+    pub fn prepaid_usd(cents: u32, available: bool) -> Self {
+        Self {
+            remaining_cents: cents,
+            limit_cents: None,
+            currency: Currency::Usd,
+            available,
+            resets: Reset::Unknown,
+            kind: CreditKind::Prepaid,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Quota {
     Pools {
         pools: Vec<Pool>,
         reset_credit: Option<ResetCredit>,
+        extra_credits: Option<Credits>,
     },
-    Balance {
-        cents: u32,
-        available: bool,
-    },
+    Credits(Credits),
     NoPlanLimits,
 }
 
@@ -120,7 +177,8 @@ pub fn pool_value(pool: &Pool) -> Option<u8> {
 pub fn vendor_value(quota: &Quota) -> Option<u8> {
     let pools = match quota {
         Quota::Pools { pools, .. } => pools,
-        Quota::Balance { .. } | Quota::NoPlanLimits => return None,
+        Quota::Credits(c) => return credits_pct(c),
+        Quota::NoPlanLimits => return None,
     };
     let five_hour = pools
         .iter()
@@ -137,7 +195,7 @@ pub fn limiting_window(quota: &Quota) -> Option<&Window> {
     let value = vendor_value(quota)?;
     let pools = match quota {
         Quota::Pools { pools, .. } => pools,
-        Quota::Balance { .. } | Quota::NoPlanLimits => return None,
+        Quota::Credits(_) | Quota::NoPlanLimits => return None,
     };
     let five_hour: Vec<&Window> = pools
         .iter()
@@ -221,8 +279,31 @@ pub fn is_low_pct(pct: u8) -> bool {
     (1..=14).contains(&pct)
 }
 
-pub fn is_low_balance(cents: u32, available: bool) -> bool {
-    cents < 100 || !available
+/// The percentage of a capped credit limit that remains, or `None` when there
+/// is no limit.
+pub fn credits_pct(c: &Credits) -> Option<u8> {
+    let limit = c.limit_cents?;
+    if c.remaining_cents == 0 {
+        return Some(0);
+    }
+    if limit == 0 {
+        return Some(100);
+    }
+    let pct = u64::from(c.remaining_cents) as f64 * 100.0 / f64::from(limit);
+    Some(pct.round().clamp(1.0, 100.0) as u8)
+}
+
+pub fn is_low_credits(c: &Credits) -> bool {
+    if !c.available {
+        return true;
+    }
+    if c.limit_cents.is_some() && c.remaining_cents == 0 {
+        return false;
+    }
+    if c.remaining_cents < 100 {
+        return true;
+    }
+    matches!(credits_pct(c), Some(pct) if is_low_pct(pct))
 }
 
 pub fn is_stale(read_at: SystemTime, now: SystemTime) -> bool {
@@ -254,8 +335,25 @@ pub fn left_from_used(used: f64) -> Option<u8> {
     left_from_fraction((100.0 - used) / 100.0)
 }
 
-pub fn balance_text(cents: u32) -> String {
-    format!("${}.{:02}", cents / 100, cents % 100)
+pub fn money_text(cents: u32, currency: Currency) -> String {
+    let sign = match currency {
+        Currency::Usd => "$",
+        Currency::Cny => "¥",
+    };
+    format!("{sign}{}.{:02}", cents / 100, cents % 100)
+}
+
+pub fn credits_note(c: &Credits) -> String {
+    let lead = match c.kind {
+        CreditKind::Prepaid => "Prepaid",
+        CreditKind::ApiCredits => "API credits",
+        CreditKind::UsageCredits => "Usage credits",
+    };
+    let amount = money_text(c.remaining_cents, c.currency);
+    match c.limit_cents {
+        Some(limit) => format!("{lead}: {amount} / {} left", money_text(limit, c.currency)),
+        None => format!("{lead}: {amount} left"),
+    }
 }
 
 fn unix_seconds(time: SystemTime) -> i64 {
@@ -271,9 +369,16 @@ fn row_phrase(row: &Row) -> Option<String> {
     let name = row.vendor.name();
     match &reading.quota {
         Quota::Pools { .. } => vendor_value(&reading.quota).map(|v| format!("{name} {v}% left")),
-        Quota::Balance { cents, available } => {
-            let note = if *available { "" } else { ", unavailable" };
-            Some(format!("{name} {} left{note}", balance_text(*cents)))
+        Quota::Credits(c) => {
+            let note = if c.available { "" } else { ", unavailable" };
+            let amount = money_text(c.remaining_cents, c.currency);
+            Some(match c.limit_cents {
+                Some(limit) => format!(
+                    "{name} {amount} of {} left{note}",
+                    money_text(limit, c.currency)
+                ),
+                None => format!("{name} {amount} left{note}"),
+            })
         }
         Quota::NoPlanLimits => Some(format!("{name} API key, no plan limits")),
     }
@@ -347,6 +452,15 @@ mod tests {
     }
 
     #[test]
+    fn the_two_balance_vendors_are_prepaid() {
+        let prepaid: Vec<Vendor> = Vendor::ALL
+            .into_iter()
+            .filter(|vendor| vendor.is_prepaid())
+            .collect();
+        assert_eq!(prepaid, [Vendor::DeepSeek, Vendor::Moonshot]);
+    }
+
+    #[test]
     fn pool_and_vendor_values() {
         let pool = Pool {
             name: None,
@@ -377,13 +491,11 @@ mod tests {
                 },
             ],
             reset_credit: None,
+            extra_credits: None,
         };
         assert_eq!(vendor_value(&quota), Some(95));
         assert_eq!(
-            vendor_value(&Quota::Balance {
-                cents: 301,
-                available: true
-            }),
+            vendor_value(&Quota::Credits(Credits::prepaid_usd(301, true))),
             None
         );
         assert_eq!(vendor_value(&Quota::NoPlanLimits), None);
@@ -403,6 +515,7 @@ mod tests {
                 windows,
             }],
             reset_credit: None,
+            extra_credits: None,
         }
     }
 
@@ -430,6 +543,7 @@ mod tests {
                 },
             ],
             reset_credit: None,
+            extra_credits: None,
         };
         assert_eq!(vendor_value(&quota(95)), Some(64));
         assert_eq!(vendor_value(&quota(0)), Some(64));
@@ -449,6 +563,7 @@ mod tests {
                 },
             ],
             reset_credit: None,
+            extra_credits: None,
         };
         assert_eq!(
             pool_value(&Pool {
@@ -474,6 +589,7 @@ mod tests {
             vendor_value(&Quota::Pools {
                 pools: vec![pool],
                 reset_credit: None,
+                extra_credits: None,
             }),
             Some(20)
         );
@@ -499,9 +615,44 @@ mod tests {
         assert!(is_low_pct(1));
         assert!(is_low_pct(14));
         assert!(!is_low_pct(15));
-        assert!(!is_low_balance(100, true));
-        assert!(is_low_balance(99, true));
-        assert!(is_low_balance(1000, false));
+        assert!(!is_low_credits(&Credits::prepaid_usd(100, true)));
+        assert!(is_low_credits(&Credits::prepaid_usd(99, true)));
+        assert!(is_low_credits(&Credits::prepaid_usd(1000, false)));
+        assert!(is_low_credits(&Credits::prepaid_usd(0, true)));
+    }
+
+    fn capped(cents: u32, limit: u32, available: bool) -> Credits {
+        Credits {
+            remaining_cents: cents,
+            limit_cents: Some(limit),
+            currency: Currency::Usd,
+            available,
+            resets: Reset::Unknown,
+            kind: CreditKind::UsageCredits,
+        }
+    }
+
+    #[test]
+    fn credit_percentages() {
+        assert_eq!(credits_pct(&Credits::prepaid_usd(301, true)), None);
+        assert_eq!(credits_pct(&capped(0, 5000, true)), Some(0));
+        assert_eq!(credits_pct(&capped(3150, 5000, true)), Some(63));
+        assert_eq!(credits_pct(&capped(125, 1000, true)), Some(13));
+        assert_eq!(credits_pct(&capped(1, 1000, true)), Some(1));
+        assert_eq!(credits_pct(&capped(1, u32::MAX, true)), Some(1));
+        assert_eq!(credits_pct(&capped(u32::MAX, 1, true)), Some(100));
+        assert_eq!(credits_pct(&capped(1, 0, true)), Some(100));
+        assert_eq!(credits_pct(&capped(u32::MAX, u32::MAX, true)), Some(100));
+    }
+
+    #[test]
+    fn credit_low_rules() {
+        assert!(!is_low_credits(&capped(0, 5000, true)));
+        assert!(is_low_credits(&capped(0, 5000, false)));
+        assert!(is_low_credits(&capped(99, 5000, true)));
+        assert!(is_low_credits(&capped(700, 5000, true)));
+        assert!(!is_low_credits(&capped(750, 5000, true)));
+        assert!(!is_low_credits(&capped(5000, 5000, true)));
     }
 
     #[test]
@@ -534,11 +685,29 @@ mod tests {
     }
 
     #[test]
-    fn balance_is_formatted_in_cents() {
-        assert_eq!(balance_text(301), "$3.01");
-        assert_eq!(balance_text(0), "$0.00");
-        assert_eq!(balance_text(42), "$0.42");
-        assert_eq!(balance_text(123456), "$1234.56");
+    fn money_is_formatted_in_cents() {
+        assert_eq!(money_text(301, Currency::Usd), "$3.01");
+        assert_eq!(money_text(0, Currency::Usd), "$0.00");
+        assert_eq!(money_text(42, Currency::Usd), "$0.42");
+        assert_eq!(money_text(123456, Currency::Usd), "$1234.56");
+        assert_eq!(money_text(301, Currency::Cny), "¥3.01");
+    }
+
+    #[test]
+    fn credit_notes_read_the_kind_and_limit() {
+        assert_eq!(
+            credits_note(&capped(1420, 5000, true)),
+            "Usage credits: $14.20 / $50.00 left"
+        );
+        assert_eq!(
+            credits_note(&Credits::prepaid_usd(1420, true)),
+            "Prepaid: $14.20 left"
+        );
+        let api = Credits {
+            kind: CreditKind::ApiCredits,
+            ..capped(1420, 5000, true)
+        };
+        assert_eq!(credits_note(&api), "API credits: $14.20 / $50.00 left");
     }
 
     #[test]
@@ -553,6 +722,7 @@ mod tests {
                 ],
             }],
             reset_credit: None,
+            extra_credits: None,
         };
         let rows = vec![
             Row {
@@ -573,10 +743,7 @@ mod tests {
             Row {
                 vendor: Vendor::DeepSeek,
                 last_good: Some(reading(
-                    Quota::Balance {
-                        cents: 301,
-                        available: true,
-                    },
+                    Quota::Credits(Credits::prepaid_usd(301, true)),
                     Duration::from_secs(60),
                 )),
                 error: None,
@@ -600,6 +767,7 @@ mod tests {
                         windows: vec![window(Label::FiveHour, 97, true)],
                     }],
                     reset_credit: None,
+                    extra_credits: None,
                 },
                 Duration::from_secs(2 * 60 * 60),
             )),
@@ -665,10 +833,7 @@ mod tests {
         let rows = vec![Row {
             vendor: Vendor::DeepSeek,
             last_good: Some(reading(
-                Quota::Balance {
-                    cents: 301,
-                    available: false,
-                },
+                Quota::Credits(Credits::prepaid_usd(301, false)),
                 Duration::from_secs(60),
             )),
             error: None,
@@ -676,6 +841,33 @@ mod tests {
         assert_eq!(
             accessibility_label(&rows, now),
             "DeepSeek $3.01 left, unavailable"
+        );
+    }
+
+    #[test]
+    fn a_capped_credit_says_how_much_of_the_limit_is_left() {
+        let now = SystemTime::now();
+        let rows = vec![
+            Row {
+                vendor: Vendor::OpenCode,
+                last_good: Some(reading(
+                    Quota::Credits(capped(3150, 5000, true)),
+                    Duration::from_secs(60),
+                )),
+                error: None,
+            },
+            Row {
+                vendor: Vendor::Moonshot,
+                last_good: Some(reading(
+                    Quota::Credits(Credits::prepaid_usd(301, false)),
+                    Duration::from_secs(60),
+                )),
+                error: None,
+            },
+        ];
+        assert_eq!(
+            accessibility_label(&rows, now),
+            "OpenCode $31.50 of $50.00 left, Moonshot $3.01 left, unavailable"
         );
     }
 
@@ -718,6 +910,7 @@ mod tests {
         Quota::Pools {
             pools,
             reset_credit: None,
+            extra_credits: None,
         }
     }
 
@@ -816,10 +1009,7 @@ mod tests {
     #[test]
     fn balance_and_no_plan_limits_have_no_limiting_window() {
         assert_eq!(
-            limiting_window(&Quota::Balance {
-                cents: 301,
-                available: true
-            }),
+            limiting_window(&Quota::Credits(Credits::prepaid_usd(301, true))),
             None
         );
         assert_eq!(limiting_window(&Quota::NoPlanLimits), None);
@@ -909,7 +1099,15 @@ mod tests {
 
     #[test]
     fn all_details_list_every_row_in_order() {
-        assert_eq!(detail_vendors(&detail_rows(), Disclosure::All), Vendor::ALL);
+        assert_eq!(
+            detail_vendors(&detail_rows(), Disclosure::All),
+            [
+                Vendor::Claude,
+                Vendor::Codex,
+                Vendor::Antigravity,
+                Vendor::DeepSeek
+            ]
+        );
         assert!(detail_vendors(&[], Disclosure::All).is_empty());
     }
 }

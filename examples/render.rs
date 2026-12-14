@@ -4,7 +4,8 @@ use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
 use ai_quota::model::{
-    Disclosure, Label, Pool, ProbeError, Quota, Reading, Reset, ResetCredit, Row, Vendor, Window,
+    Credits, Disclosure, Label, Pool, ProbeError, Quota, Reading, Reset, ResetCredit, Row, Vendor,
+    Window,
 };
 use ai_quota::{icon, menu};
 use block2::RcBlock;
@@ -57,14 +58,12 @@ impl Scenario {
                 plan(Some("Claude and GPT"), None, (0, SUNDAY)),
             ],
             reset_credit: None,
+            extra_credits: None,
         };
         let balance = |cents| {
             row(
                 Vendor::DeepSeek,
-                Quota::Balance {
-                    cents,
-                    available: true,
-                },
+                Quota::Credits(Credits::prepaid_usd(cents, true)),
             )
         };
         match self {
@@ -126,6 +125,7 @@ fn pools(pool: Pool, reset_credit: Option<ResetCredit>) -> Quota {
     Quota::Pools {
         pools: vec![pool],
         reset_credit,
+        extra_credits: None,
     }
 }
 

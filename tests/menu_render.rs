@@ -210,7 +210,11 @@ impl Theme {
             Vendor::Claude => self.pick(0xE87D5A, 0xD46643),
             Vendor::Codex => self.pick(0x34C78A, 0x1FA971),
             Vendor::Antigravity => self.pick(0x7A7EFF, 0x6366F1),
+            Vendor::OpenCode => self.pick(0xF2B84B, 0xC98A1A),
+            Vendor::Omp => self.pick(0x38C8D4, 0x169AA6),
+            Vendor::Kimi => self.pick(0xC07BFF, 0x9A52E8),
             Vendor::DeepSeek => self.pick(0x4D89FF, 0x346EEB),
+            Vendor::Moonshot => self.pick(0xE66BA8, 0xCC4B8C),
         }
     }
 
@@ -481,11 +485,11 @@ fn layout_parts_in_all_three_states() {
     let cases: [(Disclosure, &[Vendor]); 3] = [
         (Disclosure::Collapsed, &[]),
         (Disclosure::Single(Vendor::Codex), &[Vendor::Codex]),
-        (Disclosure::All, &Vendor::ALL),
+        (Disclosure::All, &FOUR),
     ];
     for (disclosure, open) in cases {
         let (size, parts) = layout(&rows, &view(disclosure, None));
-        let mut want: Vec<(Part, NSRect)> = Vendor::ALL
+        let mut want: Vec<(Part, NSRect)> = FOUR
             .into_iter()
             .zip(gauge_columns(4))
             .map(|(v, (x, w))| (Part::Column(v), frame(x, 0.0, w, STRIP)))
@@ -791,7 +795,7 @@ fn assert_red_text(pixels: &[Px], what: &str) {
 fn numbers_have_no_hue_when_healthy() {
     everywhere(|theme| {
         let shot = shoot(&four(), &ALL, theme);
-        for v in Vendor::ALL {
+        for v in FOUR {
             assert_neutral(&gauge_number(&shot, theme, v), &format!("{v:?} {theme:?}"));
         }
         for v in [Vendor::Claude, Vendor::Codex] {
@@ -965,14 +969,14 @@ fn detail_point(shot: &Shot, v: Vendor) -> Px {
 #[test]
 fn hovering_lights_the_column_and_the_detail_and_nothing_else() {
     everywhere(|theme| {
-        for v in Vendor::ALL {
+        for v in FOUR {
             let rows = four();
             let base = shoot(&rows, &ALL, theme);
             let hot = shoot(&rows, &view(Disclosure::All, Some(v)), theme);
             assert_eq!(hot.parts, base.parts);
             let lit = [Part::Column(v), Part::Detail(v)].map(|p| capsule_of(p, base.frame(p)));
             // The other gauges dim, which is checked elsewhere.
-            let others: Vec<f64> = Vendor::ALL
+            let others: Vec<f64> = FOUR
                 .into_iter()
                 .filter(|o| *o != v)
                 .map(|o| base.cx(o))
@@ -1059,7 +1063,7 @@ fn an_open_vendor_has_a_column_capsule_but_no_detail_capsule() {
         assert_px(detail_point(&other, v), theme.bg(), 1.0, "not hovered");
 
         let all = shoot(&rows, &ALL, theme);
-        for v in Vendor::ALL {
+        for v in FOUR {
             assert_px(column_point(&all, v), theme.bg(), 1.0, "no capsule");
         }
     });

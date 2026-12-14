@@ -10,11 +10,29 @@ const NOW: i64 = 1_797_170_400; // 2026-12-13T14:00:00Z
 fn vendors_are_in_fixed_order_with_names() {
     assert_eq!(
         Vendor::ALL,
-        [Vendor::Claude, Vendor::Codex, Vendor::Antigravity, Vendor::DeepSeek]
+        [
+            Vendor::Claude,
+            Vendor::Codex,
+            Vendor::Antigravity,
+            Vendor::OpenCode,
+            Vendor::Omp,
+            Vendor::Kimi,
+            Vendor::DeepSeek,
+            Vendor::Moonshot,
+        ]
     );
     assert_eq!(
         Vendor::ALL.map(Vendor::name),
-        ["Claude", "Codex", "Antigravity", "DeepSeek"]
+        [
+            "Claude",
+            "Codex",
+            "Antigravity",
+            "OpenCode",
+            "OMP",
+            "Kimi",
+            "DeepSeek",
+            "Moonshot",
+        ]
     );
 }
 
@@ -56,10 +74,10 @@ fn low_percent_is_1_to_14() {
 
 #[test]
 fn low_balance_is_under_a_dollar_or_unavailable() {
-    assert!(is_low_balance(99, true));
-    assert!(!is_low_balance(100, true));
-    assert!(is_low_balance(5000, false));
-    assert!(is_low_balance(0, true));
+    assert!(is_low_credits(&Credits::prepaid_usd(99, true)));
+    assert!(!is_low_credits(&Credits::prepaid_usd(100, true)));
+    assert!(is_low_credits(&Credits::prepaid_usd(5000, false)));
+    assert!(is_low_credits(&Credits::prepaid_usd(0, true)));
 }
 
 #[test]
@@ -111,11 +129,12 @@ fn percent_from_used() {
 
 #[test]
 fn balances_as_text() {
-    assert_eq!(balance_text(301), "$3.01");
-    assert_eq!(balance_text(0), "$0.00");
-    assert_eq!(balance_text(5), "$0.05");
-    assert_eq!(balance_text(100), "$1.00");
-    assert_eq!(balance_text(12300), "$123.00");
+    assert_eq!(money_text(301, Currency::Usd), "$3.01");
+    assert_eq!(money_text(0, Currency::Usd), "$0.00");
+    assert_eq!(money_text(5, Currency::Usd), "$0.05");
+    assert_eq!(money_text(100, Currency::Usd), "$1.00");
+    assert_eq!(money_text(12300, Currency::Usd), "$123.00");
+    assert_eq!(money_text(301, Currency::Cny), "¥3.01");
 }
 
 #[test]
