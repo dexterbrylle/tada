@@ -142,7 +142,12 @@ mod tests {
         }];
         let text = report(&rows, now);
         assert!(text.starts_with("Claude\n"), "{text}");
-        assert!(text.contains("5-hour   84% left  2h 46m"), "{text}");
+        let want = format!(
+            "5-hour   84% left  {}",
+            reset_text(&Reset::At(1_800_000_000), now)
+        );
+        assert!(text.contains(&want), "{text}");
+        assert!(!text.contains("2h 46m"), "{text}");
         assert!(text.contains("Week     97% left  "), "{text}");
     }
 
@@ -229,8 +234,12 @@ mod tests {
                 .contains("  Credits  $31.50 left of $50.00 (not available)\n")
         );
         assert!(
-            report_of(Quota::Credits(capped(3150, true, Reset::At(now + 3600))))
-                .contains("  Credits  $31.50 left of $50.00  1h 00m\n")
+            report_of(Quota::Credits(capped(3150, true, Reset::At(now + 3600)))).contains(
+                &format!(
+                    "  Credits  $31.50 left of $50.00  {}\n",
+                    reset_text(&Reset::At(now + 3600), now)
+                )
+            )
         );
 
         let pools = Quota::Pools {

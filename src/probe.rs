@@ -9,6 +9,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use libc::{kill, SIGKILL};
+
 use crate::model::ProbeError;
 
 pub struct ProbeEnv {
@@ -19,6 +21,8 @@ pub struct ProbeEnv {
 pub enum ProbeInput {
     Null,
     Bytes(Vec<u8>),
+    /// A line-oriented request. `done` sees new output starting at the
+    /// previous unfinished line, including a possibly unterminated reply.
     Interactive {
         bytes: Vec<u8>,
         done: fn(&[u8]) -> bool,
@@ -37,23 +41,19 @@ pub struct ProbeSpec {
 pub const TIMEOUT: Duration = Duration::from_secs(20);
 pub const OUTPUT_CAP: usize = 256 * 1024;
 
-// A probe owns its process group, so the group is signalled directly instead of
-// going through an extra `kill` child process.
-extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
-}
-const SIGKILL: i32 = 9;
-
 /// How long to wait for stdout to close once the child is gone. A grandchild
 /// that escaped the process group can hold the pipe open; the read must not
 /// keep the refresh waiting.
 const READ_GRACE: Duration = Duration::from_millis(300);
 
+#[derive(Default)]
 struct Shared {
     out: Vec<u8>,
     eof: bool,
     capped: bool,
     done_seen: bool,
+    stop_writer: bool,
+    exit: Option<Option<ExitStatus>>,
 }
 
 fn kill_group(pid: u32) {
@@ -73,7 +73,7 @@ pub(crate) fn request_process_termination() {
 #[derive(Default)]
 pub(crate) struct Cancellation {
     requested: AtomicBool,
-    group: Mutex<Option<u32>>,
+    groups: Mutex<Vec<u32>>,
     reaped: Condvar,
 }
 
@@ -86,6 +86,10 @@ impl Cancellation {
         CANCELLATION.with(|slot| assert!(slot.set(self.clone()).is_ok()));
     }
 
+    pub(crate) fn current() -> Option<Arc<Self>> {
+        CANCELLATION.with(|slot| slot.get().cloned())
+    }
+
     pub(crate) fn request(&self) {
         self.requested.store(true, Ordering::SeqCst);
     }
@@ -94,16 +98,24 @@ impl Cancellation {
         self.requested.load(Ordering::SeqCst) || PROCESS_TERMINATING.load(Ordering::SeqCst)
     }
 
+    fn remove(&self, group: u32) {
+        let mut active = self.groups.lock().unwrap();
+        active.retain(|&active_group| active_group != group);
+        if active.is_empty() {
+            self.reaped.notify_all();
+        }
+    }
+
     pub(crate) fn cancel(&self) {
         self.request();
-        // If spawn is already in progress, it publishes the group before
-        // unlocking. Otherwise it will see the request and skip spawn.
-        let mut active = self.group.lock().unwrap();
-        if let Some(group) = *active {
-            kill_group(group);
-            while active.is_some() {
-                active = self.reaped.wait(active).unwrap();
+        // Any spawn in progress publishes its group before unlocking.
+        // Others will see the request and skip spawn.
+        let mut active = self.groups.lock().unwrap();
+        while !active.is_empty() {
+            for &group in active.iter() {
+                kill_group(group);
             }
+            active = self.reaped.wait(active).unwrap();
         }
     }
 }
@@ -159,11 +171,13 @@ fn base_env(home: &OsStr, program: &Path) -> Vec<(OsString, OsString)> {
             dirs.push(parent);
         }
     }
-    let path = dirs
-        .iter()
-        .map(|dir| dir.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join(":");
+    // A colon in a legitimate folder name would silently add a second
+    // search location. Keep only representable absolute PATH entries.
+    let path =
+        std::env::join_paths(dirs.iter().filter(|dir| {
+            dir.is_absolute() && !dir.as_os_str().as_encoded_bytes().contains(&b':')
+        }))
+        .expect("PATH components contain no separator");
 
     vec![
         (OsString::from("HOME"), home.to_os_string()),
@@ -174,7 +188,7 @@ fn base_env(home: &OsStr, program: &Path) -> Vec<(OsString, OsString)> {
             std::env::temp_dir().into_os_string(),
         ),
         (OsString::from("LANG"), OsString::from("en_US.UTF-8")),
-        (OsString::from("PATH"), OsString::from(path)),
+        (OsString::from("PATH"), path),
     ]
 }
 
@@ -185,15 +199,23 @@ fn exit_description(status: &ExitStatus) -> String {
     }
 }
 
-fn spawn_writer(stdin: ChildStdin, bytes: Vec<u8>, keep_open: bool, stop: Arc<AtomicBool>) {
+fn spawn_writer(
+    mut stdin: ChildStdin,
+    bytes: Vec<u8>,
+    keep_open: bool,
+    shared: Arc<(Mutex<Shared>, Condvar)>,
+) {
     thread::spawn(move || {
-        let mut stdin = stdin;
         // A child that exits early closes the pipe; the write error is the
         // child's business, not a probe failure by itself.
         let _ = stdin.write_all(&bytes);
         let _ = stdin.flush();
-        while keep_open && !stop.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(10));
+        if keep_open {
+            let (lock, ready) = &*shared;
+            let mut state = lock.lock().unwrap();
+            while !state.stop_writer {
+                state = ready.wait(state).unwrap();
+            }
         }
         drop(stdin);
     });
@@ -206,19 +228,27 @@ fn spawn_reader(
 ) {
     thread::spawn(move || {
         let mut chunk = [0u8; 8192];
+        let mut line_start = 0;
         loop {
             match stdout.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
                     let capped = {
                         let mut state = shared.0.lock().unwrap();
-                        state.out.extend_from_slice(&chunk[..n]);
-                        if state.out.len() > OUTPUT_CAP {
+                        let start = state.out.len();
+                        if start + n > OUTPUT_CAP {
                             state.capped = true;
+                        } else {
+                            state.out.extend_from_slice(&chunk[..n]);
+                            if let Some(check) = done.filter(|_| !state.done_seen) {
+                                state.done_seen = check(&state.out[line_start..]);
+                                if let Some(end) = chunk[..n].iter().rposition(|&b| b == b'\n') {
+                                    line_start = start + end + 1;
+                                }
+                            }
                         }
-                        let done_now = done.is_some_and(|check| check(&state.out));
-                        if done_now {
-                            state.done_seen = true;
+                        if state.done_seen || state.capped {
+                            shared.1.notify_all();
                         }
                         state.capped
                     };
@@ -237,7 +267,7 @@ fn spawn_reader(
 }
 
 pub fn run(spec: &ProbeSpec) -> Result<Vec<u8>, ProbeError> {
-    let cancellation = CANCELLATION.with(|slot| slot.get().cloned());
+    let cancellation = Cancellation::current();
     let cancelled = || cancellation.as_ref().is_some_and(|token| token.requested());
     let cancelled_error = || ProbeError::Failed("Probe cancelled".into());
     if cancelled() {
@@ -289,7 +319,7 @@ pub fn run(spec: &ProbeSpec) -> Result<Vec<u8>, ProbeError> {
 
     let mut active = cancellation
         .as_ref()
-        .map(|token| token.group.lock().unwrap());
+        .map(|token| token.groups.lock().unwrap());
     if cancelled() {
         return Err(cancelled_error());
     }
@@ -298,23 +328,14 @@ pub fn run(spec: &ProbeSpec) -> Result<Vec<u8>, ProbeError> {
         .map_err(|_| ProbeError::Failed(format!("{name}: could not start")))?;
     let group = child.id();
     if let Some(active) = &mut active {
-        **active = Some(group);
+        active.push(group);
     }
     if cancelled() {
         kill_group(group);
     }
     drop(active);
 
-    let shared = Arc::new((
-        Mutex::new(Shared {
-            out: Vec::new(),
-            eof: false,
-            capped: false,
-            done_seen: false,
-        }),
-        Condvar::new(),
-    ));
-    let stop = Arc::new(AtomicBool::new(false));
+    let shared = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
 
     if let Some(stdin) = child.stdin.take() {
         let (bytes, keep_open) = match &spec.input {
@@ -322,7 +343,7 @@ pub fn run(spec: &ProbeSpec) -> Result<Vec<u8>, ProbeError> {
             ProbeInput::Interactive { bytes, .. } => (bytes.clone(), true),
             ProbeInput::Null => (Vec::new(), false),
         };
-        spawn_writer(stdin, bytes, keep_open, Arc::clone(&stop));
+        spawn_writer(stdin, bytes, keep_open, Arc::clone(&shared));
     }
 
     let done = match &spec.input {
@@ -333,67 +354,73 @@ pub fn run(spec: &ProbeSpec) -> Result<Vec<u8>, ProbeError> {
         spawn_reader(stdout, Arc::clone(&shared), done);
     }
 
-    let start = Instant::now();
+    let waiter_shared = Arc::clone(&shared);
+    let waiter_cancellation = cancellation.clone();
+    thread::spawn(move || {
+        let status = child.wait().ok();
+        kill_group(group);
+        if let Some(token) = &waiter_cancellation {
+            token.remove(group);
+        }
+        let mut state = waiter_shared.0.lock().unwrap();
+        state.exit = Some(status);
+        waiter_shared.1.notify_all();
+    });
+
+    let timeout_at = Instant::now() + spec.timeout;
+    let abandon_at = timeout_at + Duration::from_secs(2);
     let mut timed_out = false;
     let mut abandoned = false;
-    let status = loop {
-        let mut active = cancellation
-            .as_ref()
-            .map(|token| token.group.lock().unwrap());
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                kill_group(group);
-                if let (Some(token), Some(active)) = (&cancellation, &mut active) {
-                    **active = None;
-                    token.reaped.notify_all();
-                }
-                break Some(status);
+    let mut killed = false;
+    let status = {
+        let (lock, ready) = &*shared;
+        let mut state = lock.lock().unwrap();
+        loop {
+            if let Some(status) = state.exit {
+                break status;
             }
-            Ok(None) => {}
-            Err(_) => break None,
+            if !killed && (state.done_seen || state.capped || cancelled()) {
+                killed = true;
+                kill_group(group);
+            }
+            let now = Instant::now();
+            if !timed_out && now >= timeout_at {
+                timed_out = true;
+                killed = true;
+                kill_group(group);
+            }
+            if !cancelled() && now >= abandon_at {
+                abandoned = true;
+                break None;
+            }
+            state = if cancelled() {
+                ready.wait(state).unwrap()
+            } else {
+                let deadline = if timed_out { abandon_at } else { timeout_at };
+                let (guard, _) = ready
+                    .wait_timeout(state, deadline.saturating_duration_since(now))
+                    .unwrap();
+                guard
+            };
         }
-        drop(active);
-        let stopping = {
-            let state = shared.0.lock().unwrap();
-            state.done_seen || state.capped
-        };
-        if stopping || cancelled() {
-            kill_group(group);
-        }
-        let elapsed = start.elapsed();
-        if !timed_out && elapsed >= spec.timeout {
-            timed_out = true;
-            kill_group(group);
-        }
-        if !cancelled() && elapsed >= spec.timeout + Duration::from_secs(2) {
-            abandoned = true;
-            break None;
-        }
-        thread::sleep(Duration::from_millis(4));
     };
 
     // Whatever happened, nothing from this probe may outlive it.
-    if status.is_none() {
-        let mut active = cancellation
-            .as_ref()
-            .map(|token| token.group.lock().unwrap());
+    if abandoned {
         kill_group(group);
-        if !abandoned || cancelled() {
-            let _ = child.wait();
+        if let Some(token) = &cancellation {
+            token.remove(group);
         }
-        if let (Some(token), Some(active)) = (&cancellation, &mut active) {
-            **active = None;
-            token.reaped.notify_all();
-        }
-    }
-    stop.store(true, Ordering::Relaxed);
-    if cancelled() {
-        return Err(cancelled_error());
     }
 
-    {
+    let (out, capped, done_seen) = {
         let (lock, ready) = &*shared;
         let mut state = lock.lock().unwrap();
+        state.stop_writer = true;
+        ready.notify_all();
+        if cancelled() {
+            return Err(cancelled_error());
+        }
         let deadline = Instant::now() + READ_GRACE;
         while !state.eof && !state.capped {
             let now = Instant::now();
@@ -403,10 +430,6 @@ pub fn run(spec: &ProbeSpec) -> Result<Vec<u8>, ProbeError> {
             let (guard, _) = ready.wait_timeout(state, deadline - now).unwrap();
             state = guard;
         }
-    }
-
-    let (out, capped, done_seen) = {
-        let mut state = shared.0.lock().unwrap();
         (
             std::mem::take(&mut state.out),
             state.capped,
@@ -563,6 +586,16 @@ mod tests {
     }
 
     #[test]
+    fn path_components_cannot_insert_extra_search_folders() {
+        let env = base_env(OsStr::new("/home:name"), Path::new("/bin:./injected/tool"));
+        let (_, path) = env.iter().find(|(key, _)| key == "PATH").unwrap();
+        assert_eq!(
+            path,
+            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        );
+    }
+
+    #[test]
     fn a_plain_program_keeps_the_exact_path() {
         let dir = temp_dir("plain-path");
         let home = dir.join("home");
@@ -621,6 +654,33 @@ mod tests {
         let spec = make_spec("/bin/cat", &[], ProbeInput::Bytes(b"hello".to_vec()), &dir);
         assert_eq!(run(&spec).unwrap(), b"hello");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interactive_checks_completed_lines_only_once_and_keeps_partial_lines() {
+        use std::sync::atomic::AtomicUsize;
+        static LINES: AtomicUsize = AtomicUsize::new(0);
+        let shared = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
+        let mut output = b"ignored\n".repeat(1023);
+        output.extend_from_slice(b"reply split across reads");
+        spawn_reader(
+            std::io::Cursor::new(output.clone()),
+            shared.clone(),
+            Some(|bytes| {
+                LINES.fetch_add(
+                    bytes.iter().filter(|&&b| b == b'\n').count(),
+                    Ordering::Relaxed,
+                );
+                bytes.ends_with(b"reply split across reads")
+            }),
+        );
+        let state = shared
+            .1
+            .wait_while(shared.0.lock().unwrap(), |s| !s.eof)
+            .unwrap();
+        assert!(state.done_seen);
+        assert_eq!(state.out, output);
+        assert_eq!(LINES.load(Ordering::Relaxed), 1023);
     }
 
     #[test]

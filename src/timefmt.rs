@@ -71,19 +71,11 @@ fn local_offset(at: i64) -> i64 {
     })
 }
 
-fn named_offset(name: &str, at: i64) -> Option<i64> {
-    autoreleasepool(|_| {
-        let name = NSString::from_str(name);
-        let zone = NSTimeZone::timeZoneWithName(&name)?;
-        Some(offset_of(&zone, at))
-    })
-}
-
 /// Local civil date and time fields of a Unix timestamp.
 fn local_fields(at: i64) -> (i64, u32, u32, u32, u32, u32, usize) {
-    let local = at + local_offset(at);
+    let local = at.saturating_add(local_offset(at));
     let days = floor_div(local, 86400);
-    let secs = local - days * 86400;
+    let secs = local.rem_euclid(86400);
     let (year, month, day) = civil_from_days(days);
     // 1970-01-01 was a Thursday.
     let weekday = ((days + 4).rem_euclid(7)) as usize;
@@ -117,7 +109,11 @@ pub fn parse_rfc3339(s: &str) -> Option<i64> {
     }
     let (date, rest) = s.split_once(['T', 't'])?;
     let mut date_parts = date.split('-');
-    let year: i64 = date_parts.next()?.parse().ok()?;
+    let year = date_parts.next()?;
+    if year.len() != 4 {
+        return None;
+    }
+    let year = i64::from(parse_u32(year)?);
     let month = parse_u32(date_parts.next()?)?;
     let day = parse_u32(date_parts.next()?)?;
     if date_parts.next().is_some() || !date_exists(year, month, day) {
@@ -222,22 +218,23 @@ fn split_claude_when(s: &str) -> Option<(&str, &str, &str)> {
 /// instant it applies to, so a wall time near a daylight-saving change lands on
 /// the right side of it. A time that occurs twice may pick either instant; a
 /// skipped time settles on the instant the offset guess gives, without failing.
-fn instant_of(zone: &str, naive: i64, guess: i64) -> Option<i64> {
+fn instant_of(zone: &NSTimeZone, naive: i64, guess: i64) -> i64 {
     let mut at = naive - guess;
     for _ in 0..3 {
-        let next = naive - named_offset(zone, at)?;
+        let next = naive - offset_of(zone, at);
         if next == at {
             break;
         }
         at = next;
     }
-    Some(at)
+    at
 }
 
 pub fn parse_claude_when(s: &str, now: i64) -> Option<i64> {
     let (date_text, clock_text, zone) = split_claude_when(s)?;
     let (hour, minute) = parse_clock(clock_text)?;
-    let guess = named_offset(zone, now)?;
+    let zone = autoreleasepool(|_| NSTimeZone::timeZoneWithName(&NSString::from_str(zone)))?;
+    let guess = offset_of(&zone, now);
 
     if date_text.is_empty() {
         // No date: the time of day nearest to now, in that zone.
@@ -246,7 +243,7 @@ pub fn parse_claude_when(s: &str, now: i64) -> Option<i64> {
         for delta in -2i64..=2 {
             let candidate_days = days + delta;
             let naive = candidate_days * 86400 + hour as i64 * 3600 + minute as i64 * 60;
-            let at = instant_of(zone, naive, guess)?;
+            let at = instant_of(&zone, naive, guess);
             if best.is_none_or(|b| (at - now).abs() < (b - now).abs()) {
                 best = Some(at);
             }
@@ -270,7 +267,7 @@ pub fn parse_claude_when(s: &str, now: i64) -> Option<i64> {
         }
         let naive =
             days_from_civil(year, month, day) * 86400 + hour as i64 * 3600 + minute as i64 * 60;
-        let at = instant_of(zone, naive, guess)?;
+        let at = instant_of(&zone, naive, guess);
         if best.is_none_or(|b| (at - now).abs() < (b - now).abs()) {
             best = Some(at);
         }
@@ -278,22 +275,28 @@ pub fn parse_claude_when(s: &str, now: i64) -> Option<i64> {
     best
 }
 
+/// A 24-hour clock reading as 12-hour text: "12:00am", "1:13am", "3:59pm".
+fn clock12(hour: u32, minute: u32) -> String {
+    let meridiem = if hour < 12 { "am" } else { "pm" };
+    let hour12 = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{hour12}:{minute:02}{meridiem}")
+}
+
 pub fn reset_text(reset: &Reset, now: i64) -> String {
     match reset {
         Reset::Unknown => String::new(),
         Reset::Text(text) => text.clone(),
         Reset::At(at) => {
-            let diff = at - now;
+            let diff = at.saturating_sub(now);
             if diff <= 0 {
                 return "now".to_string();
             }
             if diff < 86400 {
-                let minutes = diff / 60;
-                if minutes >= 60 {
-                    format!("{}h {:02}m", minutes / 60, minutes % 60)
-                } else {
-                    format!("{}m", minutes.max(1))
-                }
+                let (_, _, _, hour, minute, _, _) = local_fields(*at);
+                clock12(hour, minute)
             } else {
                 let (_, month, day, _, _, _, weekday) = local_fields(*at);
                 format!(
@@ -408,6 +411,12 @@ mod tests {
         assert_eq!(parse_rfc3339("not a time"), None);
         assert_eq!(parse_rfc3339("2026-13-20T04:13:57Z"), None);
         assert_eq!(parse_rfc3339("2026-12-20T04:13:57"), None);
+    }
+
+    #[test]
+    fn extreme_dates_cannot_overflow() {
+        assert_eq!(parse_rfc3339("9223372036854775807-01-01T00:00:00Z"), None);
+        assert_eq!(reset_text(&Reset::At(i64::MIN), 1), "now");
     }
 
     #[test]
@@ -554,19 +563,39 @@ mod tests {
     }
 
     #[test]
-    fn reset_text_counts_down() {
+    fn clock12_covers_the_day() {
+        assert_eq!(clock12(0, 0), "12:00am");
+        assert_eq!(clock12(1, 13), "1:13am");
+        assert_eq!(clock12(11, 59), "11:59am");
+        assert_eq!(clock12(12, 0), "12:00pm");
+        assert_eq!(clock12(12, 5), "12:05pm");
+        assert_eq!(clock12(13, 0), "1:00pm");
+        assert_eq!(clock12(15, 59), "3:59pm");
+        assert_eq!(clock12(23, 59), "11:59pm");
+    }
+
+    fn local_clock(at: i64) -> String {
+        let (_, _, _, hour, minute, _, _) = local_fields(at);
+        clock12(hour, minute)
+    }
+
+    #[test]
+    fn reset_text_is_the_exact_time() {
         let now = 1_800_000_000;
-        assert_eq!(
-            reset_text(&Reset::At(now + 2 * 3600 + 51 * 60), now),
-            "2h 51m"
-        );
-        assert_eq!(
-            reset_text(&Reset::At(now + 3 * 3600 + 5 * 60), now),
-            "3h 05m"
-        );
-        assert_eq!(reset_text(&Reset::At(now + 51 * 60 + 59), now), "51m");
-        assert_eq!(reset_text(&Reset::At(now + 59), now), "1m");
-        assert_eq!(reset_text(&Reset::At(now + 1), now), "1m");
+        for secs in [
+            2 * 3600 + 51 * 60,
+            3 * 3600 + 5 * 60,
+            51 * 60 + 59,
+            59,
+            1,
+            86399,
+        ] {
+            assert_eq!(
+                reset_text(&Reset::At(now + secs), now),
+                local_clock(now + secs),
+                "{secs} s"
+            );
+        }
         assert_eq!(reset_text(&Reset::At(now), now), "now");
         assert_eq!(reset_text(&Reset::At(now - 60), now), "now");
         assert_eq!(reset_text(&Reset::Text("tomorrow".into()), now), "tomorrow");
@@ -754,7 +783,7 @@ mod tests {
                 &credit(CreditKind::UsageCredits, Reset::At(GAUGE_NOW + 3600)),
                 GAUGE_NOW
             ),
-            "1h 00m"
+            local_clock(GAUGE_NOW + 3600)
         );
         assert_eq!(
             gauge_caption(
@@ -766,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pool_caption_counts_down_the_limiting_window() {
+    fn a_pool_caption_shows_the_limiting_window_reset() {
         use crate::model::{Label, Vendor, Window};
         let window = |pct, resets| Window {
             label: Label::FiveHour,
@@ -778,7 +807,10 @@ mod tests {
             Vendor::Claude,
             gauge_pool(vec![window(90, Reset::At(GAUGE_NOW + 2 * 3600))]),
         );
-        assert_eq!(gauge_caption(&row, GAUGE_NOW), "2h 00m");
+        assert_eq!(
+            gauge_caption(&row, GAUGE_NOW),
+            local_clock(GAUGE_NOW + 2 * 3600)
+        );
 
         // Two windows tie on value: the earliest reset is the one shown.
         let row = caption_row(
@@ -788,7 +820,10 @@ mod tests {
                 window(50, Reset::At(GAUGE_NOW + 3600)),
             ]),
         );
-        assert_eq!(gauge_caption(&row, GAUGE_NOW), "1h 00m");
+        assert_eq!(
+            gauge_caption(&row, GAUGE_NOW),
+            local_clock(GAUGE_NOW + 3600)
+        );
 
         let row = caption_row(Vendor::Codex, gauge_pool(vec![window(50, Reset::Unknown)]));
         assert_eq!(gauge_caption(&row, GAUGE_NOW), "");

@@ -28,6 +28,7 @@ use objc2_service_management::{SMAppService, SMAppServiceStatus};
 use crate::icon::{self, Slot};
 use crate::menu::{self, MenuContent, Part};
 use crate::model::{self, Row, Vendor};
+use crate::notify::{BannerHost, QuotaNotifier};
 use crate::probe::{self, Cancellation};
 use crate::refresh::{self, Event, Refresher, Trigger};
 
@@ -246,6 +247,8 @@ struct State {
     spinner_timer: Option<Retained<NSTimer>>,
     open: bool,
     wake_timer: Option<Retained<NSTimer>>,
+    notifier: QuotaNotifier,
+    banners: BannerHost,
 }
 
 impl State {
@@ -254,6 +257,7 @@ impl State {
             return;
         }
         self.cancellation.request();
+        self.banners.dismiss_all();
         self.open = false;
         self.sync_spinner();
         self.menu.cancelTrackingWithoutAnimation();
@@ -338,14 +342,21 @@ impl State {
     }
 
     fn drain(&mut self, mtm: MainThreadMarker) {
+        // A probe finishing and the next one starting often arrive together.
+        // Apply the whole batch before rebuilding the open menu.
+        let mut redraw = false;
         while let Ok(event) = self.events.try_recv() {
             refresh::apply(&mut self.rows, &event);
+            if let Event::Finished(vendor, Ok(reading)) = &event {
+                let now = menu::unix_seconds(SystemTime::now());
+                for alert in self.notifier.observe(*vendor, reading, now) {
+                    self.banners.enqueue(alert);
+                }
+            }
             match event {
                 Event::Started(vendor) => {
                     self.probing = Some(vendor);
-                    if self.open {
-                        self.update_menu(mtm, SystemTime::now());
-                    }
+                    redraw |= self.open;
                     continue;
                 }
                 Event::Done(time) => {
@@ -361,6 +372,9 @@ impl State {
                 }
                 Event::Detected(_) => {}
             }
+            redraw = true;
+        }
+        if redraw {
             self.redraw(mtm);
         }
     }
@@ -523,10 +537,10 @@ impl Drop for QuitSignal {
     }
 }
 
-fn common_timer(
+pub(crate) fn common_timer(
     interval: f64,
     repeats: bool,
-    action: impl Fn(NonNull<NSTimer>) + Send + 'static,
+    action: impl Fn(NonNull<NSTimer>) + 'static,
 ) -> Retained<NSTimer> {
     let block = RcBlock::new(action);
     unsafe {
@@ -578,8 +592,8 @@ fn action(
 
 pub fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
-        .filter(|path| !path.is_empty())
         .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
 }
 
 fn instance_lock(home: &Path) -> io::Result<Option<File>> {
@@ -662,6 +676,8 @@ pub fn run() {
             spinner_timer: None,
             open: false,
             wake_timer: None,
+            notifier: QuotaNotifier::default(),
+            banners: BannerHost::new(mtm),
         });
     });
     status.setMenu(Some(&menu));
@@ -705,6 +721,7 @@ pub fn run() {
         if let Some(timer) = state.wake_timer {
             timer.invalidate();
         }
+        state.banners.dismiss_all();
     }
 }
 

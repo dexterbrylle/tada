@@ -54,10 +54,19 @@ fn claude_when_in_the_named_zone() {
     for (text, want) in [
         ("Dec 14 at 12am (Asia/Manila)", utc(2026, 12, 13, 16, 0, 0)),
         ("Dec 14 at 12pm (Asia/Manila)", utc(2026, 12, 14, 4, 0, 0)),
-        ("Dec 14 at 3:59pm (Asia/Manila)", utc(2026, 12, 14, 7, 59, 0)),
+        (
+            "Dec 14 at 3:59pm (Asia/Manila)",
+            utc(2026, 12, 14, 7, 59, 0),
+        ),
         ("Dec 19 at 1am (Asia/Manila)", utc(2026, 12, 18, 17, 0, 0)),
-        ("Dec 15 at 9am (America/New_York)", utc(2026, 12, 15, 14, 0, 0)),
-        ("Dec 20 at 12pm (Pacific/Kiritimati)", utc(2026, 12, 19, 22, 0, 0)),
+        (
+            "Dec 15 at 9am (America/New_York)",
+            utc(2026, 12, 15, 14, 0, 0),
+        ),
+        (
+            "Dec 20 at 12pm (Pacific/Kiritimati)",
+            utc(2026, 12, 19, 22, 0, 0),
+        ),
     ] {
         assert_eq!(parse_claude_when(text, NOW), Some(want), "{text}");
     }
@@ -66,7 +75,10 @@ fn claude_when_in_the_named_zone() {
 #[test]
 fn claude_when_follows_the_zones_summer_time() {
     assert_eq!(
-        parse_claude_when("Jul 15 at 9am (America/New_York)", utc(2026, 7, 10, 0, 0, 0)),
+        parse_claude_when(
+            "Jul 15 at 9am (America/New_York)",
+            utc(2026, 7, 10, 0, 0, 0)
+        ),
         Some(utc(2026, 7, 15, 13, 0, 0))
     );
 }
@@ -112,23 +124,40 @@ fn claude_when_rejects_other_shapes_and_zones() {
 }
 
 #[test]
-fn reset_text_under_a_day_counts_down() {
-    for (secs, want) in [
-        (2 * 3600 + 51 * 60, "2h 51m"),
-        (2 * 3600 + 51 * 60 + 59, "2h 51m"),
-        (3 * 3600 + 5 * 60, "3h 05m"),
-        (3600, "1h 00m"),
-        (51 * 60, "51m"),
-        (5 * 60, "5m"),
-        (119, "1m"),
-        (30, "1m"),
-        (1, "1m"),
-        (0, "now"),
-        (-100, "now"),
-        (86399, "23h 59m"),
+fn reset_text_under_a_day_is_the_exact_local_time() {
+    for secs in [
+        2 * 3600 + 51 * 60,
+        2 * 3600 + 51 * 60 + 59,
+        3 * 3600 + 5 * 60,
+        3600,
+        51 * 60,
+        5 * 60,
+        119,
+        30,
+        1,
+        86399,
     ] {
-        assert_eq!(reset_text(&Reset::At(NOW + secs), NOW), want, "{secs} s");
+        assert_eq!(
+            reset_text(&Reset::At(NOW + secs), NOW),
+            clock12(NOW + secs),
+            "{secs} s"
+        );
     }
+    for secs in [0, -100] {
+        assert_eq!(reset_text(&Reset::At(NOW + secs), NOW), "now", "{secs} s");
+    }
+}
+
+/// 12-hour clock text of the local time at `t`, from the local 24-hour clock.
+fn clock12(t: i64) -> String {
+    let l = local(t);
+    let (h, m) = l.hhmm.split_once(':').unwrap();
+    let h: u32 = h.parse().unwrap();
+    format!(
+        "{}:{m}{}",
+        (h + 11) % 12 + 1,
+        if h < 12 { "am" } else { "pm" }
+    )
 }
 
 #[test]
@@ -148,7 +177,10 @@ fn reset_text_from_a_day_on_is_the_local_date() {
 
 #[test]
 fn reset_text_for_text_and_unknown() {
-    assert_eq!(reset_text(&Reset::Text("in a while".into()), NOW), "in a while");
+    assert_eq!(
+        reset_text(&Reset::Text("in a while".into()), NOW),
+        "in a while"
+    );
     assert_eq!(reset_text(&Reset::Unknown, NOW), "");
 }
 
@@ -158,7 +190,10 @@ fn reset_tooltip_is_the_exact_local_time() {
         let l = local(t);
         assert_eq!(
             reset_tooltip(&Reset::At(t)),
-            Some(format!("Resets {} {} {} at {}", l.weekday, l.day, l.month, l.hhmm))
+            Some(format!(
+                "Resets {} {} {} at {}",
+                l.weekday, l.day, l.month, l.hhmm
+            ))
         );
     }
     assert_eq!(reset_tooltip(&Reset::Unknown), None);
