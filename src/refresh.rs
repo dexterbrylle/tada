@@ -87,32 +87,26 @@ impl Refresher {
 
     pub fn run_once(&mut self, trigger: Trigger, emit: &mut dyn FnMut(Event)) {
         let redetect = self.detected.is_none() || matches!(trigger, Trigger::Manual);
+        let installed = self.detected.get_or_insert_default();
         if redetect {
-            let installed = match self.shell {
-                Some(lookup) => {
-                    let shell = |name: &str| lookup(name);
-                    detect::detect(&self.home, &self.search, &shell)
-                }
-                None => detect::detect(&self.home, &self.search, &|_| None),
-            };
+            let shell = self.shell.unwrap_or(|_| None);
+            let mut current = detect::detect_cli(&self.home, &self.search, &shell);
+            // Keep the prior Pi rows until a complete auth file says otherwise.
+            current.extend(installed.drain(..).filter(|item| item.vendor.is_prepaid()));
+            *installed = current;
+        }
+        let pi_changed = detect::recheck_pi(&self.home, installed);
+        if redetect || pi_changed {
             emit(Event::Detected(
                 installed.iter().map(|item| item.vendor).collect(),
             ));
-            self.detected = Some(installed);
-        } else if let Some(installed) = &mut self.detected {
-            // A key added to or removed from Pi shows at the next refresh of any kind.
-            if detect::recheck_pi(&self.home, installed) {
-                emit(Event::Detected(
-                    installed.iter().map(|item| item.vendor).collect(),
-                ));
-            }
         }
 
         let env = ProbeEnv {
             home: self.home.clone(),
             work_dir: self.home.join("Library/Application Support/Tada/work"),
         };
-        for item in self.detected.clone().unwrap_or_default() {
+        for item in installed.iter() {
             emit(Event::Started(item.vendor));
             if item.vendor == Vendor::Claude {
                 if let Some(message) = &self.claude_paused {
@@ -123,7 +117,7 @@ impl Refresher {
                     continue;
                 }
             }
-            let result = probe_vendor(&item, &env);
+            let result = probe_vendor(item, &env);
             if item.vendor == Vendor::Claude {
                 if let Err(ProbeError::NotFree(message)) = &result {
                     self.claude_paused = Some(message.clone());
@@ -140,22 +134,18 @@ fn not_supported(vendor: Vendor) -> ProbeError {
 }
 
 fn probe_vendor(item: &Installed, env: &ProbeEnv) -> Result<Reading, ProbeError> {
-    if matches!(item.vendor, Vendor::OpenCode | Vendor::Omp | Vendor::Kimi) {
-        return Err(not_supported(item.vendor));
-    }
-    let program = match item.vendor {
-        Vendor::DeepSeek | Vendor::Moonshot => None,
-        _ => Some(item.program.clone().ok_or_else(|| {
-            ProbeError::Failed(format!("{} is not installed", item.vendor.name()))
-        })?),
+    let program = || {
+        item.program
+            .as_deref()
+            .ok_or_else(|| ProbeError::Failed(format!("{} is not installed", item.vendor.name())))
     };
     let spec = match item.vendor {
-        Vendor::Claude => claude::spec(program.as_deref().unwrap(), env),
-        Vendor::Codex => codex::spec(program.as_deref().unwrap(), env),
-        Vendor::Antigravity => antigravity::spec(program.as_deref().unwrap(), env),
+        Vendor::Claude => claude::spec(program()?, env),
+        Vendor::Codex => codex::spec(program()?, env),
+        Vendor::Antigravity => antigravity::spec(program()?, env),
         Vendor::DeepSeek => deepseek::spec(&env.home, env)?,
         Vendor::Moonshot => moonshot::spec(&env.home, env)?,
-        Vendor::OpenCode | Vendor::Omp | Vendor::Kimi => unreachable!("refused above"),
+        Vendor::OpenCode | Vendor::Omp | Vendor::Kimi => return Err(not_supported(item.vendor)),
     };
     let bytes = probe::run(&spec)?;
     let quota = match item.vendor {
@@ -185,8 +175,8 @@ pub fn apply(rows: &mut Vec<Row>, event: &Event) {
                 if !vendors.contains(&vendor) {
                     continue;
                 }
-                match rows.iter().find(|row| row.vendor == vendor) {
-                    Some(row) => next.push(row.clone()),
+                match rows.iter().position(|row| row.vendor == vendor) {
+                    Some(index) => next.push(rows.swap_remove(index)),
                     None => next.push(Row {
                         vendor,
                         last_good: None,

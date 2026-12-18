@@ -34,35 +34,16 @@ fn find_program(search: &[PathBuf], name: &str) -> Option<PathBuf> {
         .find(|candidate| executable_file(candidate))
 }
 
-/// Pi stores its credentials in `~/.pi/agent/auth.json`. Only the existence of
-/// the provider's object matters here; the probe reads its key.
-///
-/// `None` when the file cannot be read or parsed, as while Pi is rewriting it.
-fn pi_has_provider(home: &Path, provider: &str) -> Option<bool> {
-    match std::fs::read(home.join(".pi/agent/auth.json")) {
-        Ok(bytes) => balance::pi_entry(&bytes, provider)
-            .ok()
-            .map(|entry| entry.is_some_and(|entry| entry.is_object)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
-        Err(_) => None,
-    }
-}
-
-const PI_VENDORS: [(Vendor, &str); 2] = [
-    (Vendor::DeepSeek, "deepseek"),
-    (Vendor::Moonshot, "moonshotai"),
-];
-
 /// Brings the vendors that live in Pi's auth file up to date and leaves the
 /// rest alone. It costs one small file, where looking for a CLI can mean asking
 /// the login shell. Returns whether the list changed.
 pub fn recheck_pi(home: &Path, installed: &mut Vec<Installed>) -> bool {
     let mut changed = false;
-    for (vendor, provider) in PI_VENDORS {
+    let Some(providers) = balance::providers(home) else {
+        return false;
+    };
+    for (vendor, present) in providers {
         let listed = installed.iter().any(|item| item.vendor == vendor);
-        let Some(present) = pi_has_provider(home, provider) else {
-            continue;
-        };
         if present == listed {
             continue;
         }
@@ -83,6 +64,16 @@ pub fn recheck_pi(home: &Path, installed: &mut Vec<Installed>) -> bool {
 }
 
 pub fn detect(
+    home: &Path,
+    search: &[PathBuf],
+    shell: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Vec<Installed> {
+    let mut installed = detect_cli(home, search, shell);
+    recheck_pi(home, &mut installed);
+    installed
+}
+
+pub(crate) fn detect_cli(
     home: &Path,
     search: &[PathBuf],
     shell: &dyn Fn(&str) -> Option<PathBuf>,
@@ -115,7 +106,6 @@ pub fn detect(
             });
         }
     }
-    recheck_pi(home, &mut installed);
     installed
 }
 
