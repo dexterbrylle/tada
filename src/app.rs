@@ -26,6 +26,7 @@ use objc2_foundation::{NSNotification, NSRunLoop, NSRunLoopCommonModes, NSString
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
 use crate::icon::{self, Slot};
+use crate::launch;
 use crate::menu::{self, MenuContent, Part};
 use crate::model::{self, Row, Vendor};
 use crate::notify::{BannerHost, QuotaNotifier};
@@ -90,6 +91,16 @@ pub(crate) fn disclose(part: Part) {
                 state.content.disclose(part);
                 state.update_menu(mtm, SystemTime::now());
             }
+        });
+    });
+}
+
+/// Closes the menu and opens `vendor`'s command line tool in a terminal.
+pub(crate) fn launch(vendor: Vendor) {
+    on_main(move || {
+        with_state(move |state, _| {
+            state.menu.cancelTracking();
+            state.open_terminal(vendor);
         });
     });
 }
@@ -170,6 +181,16 @@ define_class!(
             with_state(|state, _| state.toggle_login());
         }
 
+        #[unsafe(method(openTerminal:))]
+        fn open_terminal(&self, item: &NSMenuItem) {
+            if let Some(vendor) = usize::try_from(item.tag())
+                .ok()
+                .and_then(|index| Vendor::ALL.get(index).copied())
+            {
+                with_state(move |state, _| state.open_terminal(vendor));
+            }
+        }
+
         #[unsafe(method(quitQuota:))]
         fn quit_quota(&self, _: &NSMenuItem) {
             probe::request_process_termination();
@@ -232,6 +253,10 @@ struct State {
     menu: Retained<NSMenu>,
     button: Retained<NSStatusBarButton>,
     refresh_item: Retained<NSMenuItem>,
+    terminal_item: Retained<NSMenuItem>,
+    delegate: Retained<MenuDelegate>,
+    home: PathBuf,
+    programs: Vec<(Vendor, PathBuf)>,
     login_item: Retained<NSMenuItem>,
     login: Retained<SMAppService>,
     login_error: Option<Retained<NSString>>,
@@ -264,6 +289,39 @@ impl State {
         self.cancellation.cancel();
         // Let process exit remove the item. setVisible persists the hidden state across launches.
         NSApplication::sharedApplication(mtm).terminate(None);
+    }
+
+    fn open_terminal(&self, vendor: Vendor) {
+        let Some((_, program)) = self.programs.iter().find(|(found, _)| *found == vendor) else {
+            return;
+        };
+        if let Err(error) = launch::open(&self.home, vendor, program) {
+            eprintln!(
+                "Tada could not open {} in a terminal: {error}",
+                vendor.name()
+            );
+        }
+    }
+
+    /// One item per command line tool, under "Open in Terminal" above Refresh.
+    fn rebuild_terminal_menu(&self, mtm: MainThreadMarker) {
+        let Some(submenu) = self.terminal_item.submenu() else {
+            return;
+        };
+        submenu.removeAllItems();
+        for (vendor, _) in &self.programs {
+            if !launch::launches(*vendor) {
+                continue;
+            }
+            let item = action(mtm, &self.delegate, vendor.name(), "", sel!(openTerminal:));
+            let index = Vendor::ALL
+                .iter()
+                .position(|known| known == vendor)
+                .unwrap();
+            item.setTag(index as isize);
+            submenu.addItem(&item);
+        }
+        self.terminal_item.setHidden(submenu.numberOfItems() == 0);
     }
 
     fn trigger(&mut self, trigger: Trigger) {
@@ -369,6 +427,11 @@ impl State {
                 }
                 Event::Finished(..) => {
                     self.probing = None;
+                }
+                Event::Programs(programs) => {
+                    self.programs = programs;
+                    self.rebuild_terminal_menu(mtm);
+                    continue;
                 }
                 Event::Detected(_) => {}
             }
@@ -632,6 +695,13 @@ pub fn run() {
     let button = status.button(mtm).expect("status item requires a button");
     let delegate: Retained<MenuDelegate> =
         unsafe { objc2::msg_send![MenuDelegate::alloc(mtm), init] };
+    let terminal_menu =
+        NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Open in Terminal"));
+    terminal_menu.setAutoenablesItems(false);
+    let terminal_item = NSMenuItem::new(mtm);
+    terminal_item.setTitle(&NSString::from_str("Open in Terminal"));
+    terminal_item.setSubmenu(Some(&terminal_menu));
+    terminal_item.setHidden(true);
     let refresh_item = action(mtm, &delegate, "Refresh", "r", sel!(refreshQuota:));
     let login_item = action(mtm, &delegate, "Open at login", "", sel!(toggleLogin:));
     let quit_item = action(mtm, &delegate, "Quit", "q", sel!(quitQuota:));
@@ -639,6 +709,7 @@ pub fn run() {
     menu.setMinimumWidth(336.0);
     menu.setAutoenablesItems(false);
     menu.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    menu.addItem(&terminal_item);
     menu.addItem(&refresh_item);
     menu.addItem(&login_item);
     menu.addItem(&quit_item);
@@ -654,13 +725,18 @@ pub fn run() {
         }
     };
     let worker_cancellation = cancellation.clone();
-    std::thread::spawn(move || worker(home, request_rx, event_tx, worker_cancellation));
+    let worker_home = home.clone();
+    std::thread::spawn(move || worker(worker_home, request_rx, event_tx, worker_cancellation));
     APP.with_borrow_mut(|state| {
         *state = Some(State {
             cancellation,
             menu: menu.clone(),
             button,
             refresh_item,
+            terminal_item,
+            delegate: delegate.clone(),
+            home,
+            programs: Vec::new(),
             login_item,
             login: unsafe { SMAppService::mainAppService() },
             login_error: None,

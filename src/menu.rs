@@ -115,6 +115,9 @@ pub enum Part {
     Detail(Vendor),
     Toggle,
     Empty,
+    /// The button on a vendor row that opens its tool in a terminal. Only the
+    /// live menu has one; previews draw its glyph as part of the row.
+    Launch(Vendor),
 }
 
 /// Size of the custom menu content and the frame of every visible part, in
@@ -537,7 +540,7 @@ fn capsule_frame(part: Part, width: f64, height: f64) -> Option<NSRect> {
         Part::Column(_) => (3.0, 3.0),
         Part::Detail(_) => (6.0, 3.0),
         Part::Toggle => (6.0, 2.0),
-        Part::Empty => return None,
+        Part::Empty | Part::Launch(_) => return None,
     };
     Some(rect(x, y, width - 2.0 * x, height - 2.0 * y))
 }
@@ -626,6 +629,35 @@ fn draw_chevron(expanded: bool) {
     path.setLineJoinStyle(NSLineJoinStyle::Round);
     NSColor::tertiaryLabelColor().setStroke();
     path.stroke();
+}
+
+/// A chevron and an underscore, centred in the 24 x 22 pt terminal button at
+/// x = 300. `y` is the centre of the title line, from the bottom.
+fn draw_launch_glyph(y: f64) {
+    let path = NSBezierPath::bezierPath();
+    path.moveToPoint(NSPoint::new(307.0, y + 3.5));
+    path.lineToPoint(NSPoint::new(310.5, y));
+    path.lineToPoint(NSPoint::new(307.0, y - 3.5));
+    path.moveToPoint(NSPoint::new(312.5, y - 3.5));
+    path.lineToPoint(NSPoint::new(317.0, y - 3.5));
+    path.setLineWidth(1.4);
+    path.setLineCapStyle(NSLineCapStyle::Round);
+    path.setLineJoinStyle(NSLineJoinStyle::Round);
+    NSColor::secondaryLabelColor().setStroke();
+    path.stroke();
+}
+
+/// The terminal button's frame in its row, top-left origin.
+fn launch_frame(center: f64) -> NSRect {
+    rect(300.0, center - 11.0, 24.0, 22.0)
+}
+
+fn spinner_x(content: &Content) -> f64 {
+    if content.launch.is_some() {
+        290.0
+    } else {
+        314.0
+    }
 }
 
 #[derive(PartialEq)]
@@ -759,6 +791,9 @@ struct Content {
     divider: bool,
     chevron: Option<bool>,
     spinner_top: Option<f64>,
+    /// The centre of the title line, from the top, when the row has a
+    /// terminal button.
+    launch: Option<f64>,
 }
 
 impl Content {
@@ -807,6 +842,9 @@ impl Content {
         }
         if let Some(expanded) = self.chevron {
             draw_chevron(expanded);
+        }
+        if let Some(center) = self.launch {
+            draw_launch_glyph(self.height - center);
         }
         if self.divider {
             draw_divider();
@@ -1109,6 +1147,16 @@ fn credit_row(content: &mut Content, row: &Row, credits: &model::Credits, top: f
     }
 }
 
+/// Where a value on the title line ends, clear of the button and spinner.
+fn value_right(launch: bool, spinning: bool) -> f64 {
+    match (launch, spinning) {
+        (true, true) => 280.0,
+        (true, false) => 294.0,
+        (false, true) => 298.0,
+        (false, false) => 320.0,
+    }
+}
+
 fn vendor_content(row: &Row, now: SystemTime, spinning: bool) -> Content {
     let regular = unsafe { NSFontWeightRegular };
     let medium = unsafe { NSFontWeightMedium };
@@ -1133,6 +1181,7 @@ fn vendor_content(row: &Row, now: SystemTime, spinning: bool) -> Content {
         accessibility: name.into(),
         divider: true,
         spinner_top: spinning.then_some(10.0 + title_height / 2.0),
+        launch: crate::launch::launches(row.vendor).then_some(10.0 + title_height / 2.0),
         ..Content::default()
     };
     content.prose(
@@ -1243,7 +1292,7 @@ fn vendor_content(row: &Row, now: SystemTime, spinning: bool) -> Content {
                 ),
                 None => format!("{} left", model::money_text(c.remaining_cents, c.currency)),
             };
-            let right = if spinning { 298.0 } else { 320.0 };
+            let right = value_right(content.launch.is_some(), spinning);
             content.text(
                 &value,
                 rect(100.0, 10.0, right - 100.0, 22.0),
@@ -1257,7 +1306,7 @@ fn vendor_content(row: &Row, now: SystemTime, spinning: bool) -> Content {
         }
         Some(Quota::NoPlanLimits) => {
             let value = "API key, no plan limits";
-            let right = if spinning { 298.0 } else { 320.0 };
+            let right = value_right(content.launch.is_some(), spinning);
             content.text(
                 value,
                 rect(100.0, 10.0, right - 100.0, 22.0),
@@ -1365,7 +1414,9 @@ impl Interaction {
         Preview {
             disclosure: self.disclosure.get(),
             hovered: match active {
-                Some(Part::Column(vendor) | Part::Detail(vendor)) => Some(vendor),
+                Some(Part::Column(vendor) | Part::Detail(vendor) | Part::Launch(vendor)) => {
+                    Some(vendor)
+                }
                 _ => None,
             },
             toggle_hovered: active == Some(Part::Toggle),
@@ -1380,7 +1431,9 @@ impl Interaction {
                     || Some(candidate) == old
                     || Some(candidate) == part
                     || matches!(candidate, Part::Detail(v) if old == Some(Part::Column(v))
-                        || part == Some(Part::Column(v)))
+                        || part == Some(Part::Column(v))
+                        || old == Some(Part::Launch(v))
+                        || part == Some(Part::Launch(v)))
             });
         }
     }
@@ -1408,7 +1461,7 @@ impl Interaction {
     }
 }
 
-fn draw_spinner(y: f64, phase: u8) {
+fn draw_spinner(x: f64, y: f64, phase: u8) {
     let path = NSBezierPath::bezierPath();
     path.setLineWidth(1.0);
     path.setLineCapStyle(NSLineCapStyle::Round);
@@ -1419,8 +1472,8 @@ fn draw_spinner(y: f64, phase: u8) {
         let opacity = 1.0 - f64::from((index + 8 - phase) % 8) * 0.11;
         ink.colorWithAlphaComponent(ink.alphaComponent() * opacity)
             .setStroke();
-        path.moveToPoint(NSPoint::new(314.0 + 3.0 * dx, y + 3.0 * dy));
-        path.lineToPoint(NSPoint::new(314.0 + 5.5 * dx, y + 5.5 * dy));
+        path.moveToPoint(NSPoint::new(x + 3.0 * dx, y + 3.0 * dy));
+        path.lineToPoint(NSPoint::new(x + 5.5 * dx, y + 5.5 * dy));
         path.stroke();
         path.removeAllPoints();
     }
@@ -1452,7 +1505,11 @@ define_class!(
                 let content = Rc::clone(&self.ivars().content.borrow());
                 content.draw_foreground();
                 if let Some(top) = content.spinner_top {
-                    draw_spinner(content.height - top, self.ivars().spinner_phase.get());
+                    draw_spinner(
+                        spinner_x(&content),
+                        content.height - top,
+                        self.ivars().spinner_phase.get(),
+                    );
                 }
             });
         }
@@ -1495,7 +1552,17 @@ define_class!(
         fn draw_rect(&self, _: NSRect) {
             autoreleasepool(|_| {
                 let state = self.ivars();
-                if state.part != Part::Empty {
+                if let Part::Launch(_) = state.part {
+                    if state.interaction.active.get() == Some(state.part) {
+                        let dark = dark_appearance();
+                        fill(
+                            self.bounds(),
+                            6.0,
+                            &NSColor::labelColor()
+                                .colorWithAlphaComponent(if dark { 0.08 } else { 0.06 }),
+                        );
+                    }
+                } else if state.part != Part::Empty {
                     let content = Rc::clone(&state.foreground.ivars().content.borrow());
                     content.draw_background(
                         state.part, self.bounds().size.width, state.interaction.preview(), dark_appearance(),
@@ -1513,8 +1580,21 @@ define_class!(
         }
 
         #[unsafe(method(mouseExited:))]
-        fn mouse_exited(&self, _: &NSEvent) {
-            self.ivars().interaction.clear_part(self.ivars().part);
+        fn mouse_exited(&self, event: &NSEvent) {
+            let state = self.ivars();
+            // SAFETY: the view is alive for this call; its superview is the row.
+            let row = unsafe { self.superview() };
+            if let (Part::Launch(vendor), Some(row)) = (state.part, row) {
+                // Back on the row: keep it lit, since its own area never left.
+                let point = row.convertPoint_fromView(event.locationInWindow(), None);
+                if state.interaction.active.get() == Some(state.part)
+                    && NSPointInRect(point, row.bounds())
+                {
+                    state.interaction.set_hover(Some(Part::Detail(vendor)));
+                    return;
+                }
+            }
+            state.interaction.clear_part(state.part);
         }
 
         #[unsafe(method(mouseDown:))]
@@ -1624,7 +1704,10 @@ impl QuotaView {
     }
 
     fn is_button(&self) -> bool {
-        matches!(self.ivars().part, Part::Column(_) | Part::Toggle)
+        matches!(
+            self.ivars().part,
+            Part::Column(_) | Part::Toggle | Part::Launch(_)
+        )
     }
 
     fn selected(&self) -> bool {
@@ -1634,7 +1717,10 @@ impl QuotaView {
 
     fn press(&self) -> bool {
         if self.is_button() && self.ivars().attached.get() {
-            crate::app::disclose(self.ivars().part);
+            match self.ivars().part {
+                Part::Launch(vendor) => crate::app::launch(vendor),
+                part => crate::app::disclose(part),
+            }
             true
         } else {
             false
@@ -1828,6 +1914,7 @@ pub(crate) struct MenuContent {
     items: Vec<Item>,
     folded: Vec<Item>,
     columns: Vec<(Vendor, Retained<QuotaView>)>,
+    launchers: Vec<(Vendor, Retained<QuotaView>)>,
 }
 
 impl MenuContent {
@@ -1837,6 +1924,7 @@ impl MenuContent {
             items: Vec::new(),
             folded: Vec::new(),
             columns: Vec::new(),
+            launchers: Vec::new(),
         }
     }
 
@@ -1946,6 +2034,67 @@ impl MenuContent {
             self.items.insert(index, item);
         }
         self.update_columns(mtm, &gauges, now);
+        self.update_launchers(mtm);
+    }
+
+    /// A terminal button on each vendor row that offers one, as a subview of
+    /// that row so it folds away with it.
+    fn update_launchers(&mut self, mtm: MainThreadMarker) {
+        let shown: Vec<(Vendor, &QuotaView, f64)> = self
+            .items
+            .iter()
+            .filter_map(|item| match item.section {
+                Section::Vendor(vendor) => {
+                    let content = item.view.ivars().foreground.ivars().content.borrow();
+                    content.launch.map(|center| (vendor, &*item.view, center))
+                }
+                _ => None,
+            })
+            .collect();
+        let held: Vec<Vendor> = shown
+            .iter()
+            .map(|(vendor, _, _)| *vendor)
+            .chain(self.folded.iter().filter_map(|item| match item.section {
+                Section::Vendor(vendor) => Some(vendor),
+                _ => None,
+            }))
+            .collect();
+        self.launchers.retain(|(vendor, view)| {
+            if held.contains(vendor) {
+                true
+            } else {
+                view.set_attached(false);
+                view.removeFromSuperview();
+                false
+            }
+        });
+        for (vendor, view) in &self.launchers {
+            if !shown.iter().any(|(shown, _, _)| shown == vendor) {
+                view.set_attached(false);
+            }
+        }
+        for (vendor, row, center) in shown {
+            let frame = from_top(launch_frame(center), row.frame().size.height);
+            let title = crate::launch::title(vendor);
+            let content = Content {
+                height: 22.0,
+                tips: vec![(rect(0.0, 0.0, 24.0, 22.0), title.clone())],
+                accessibility: title,
+                ..Content::default()
+            };
+            let view = match self.launchers.iter().find(|(found, _)| *found == vendor) {
+                Some((_, view)) => view.clone(),
+                None => {
+                    let view =
+                        QuotaView::new(mtm, frame, Part::Launch(vendor), self.interaction.clone());
+                    row.addSubview(&view);
+                    self.launchers.push((vendor, view.clone()));
+                    view
+                }
+            };
+            view.update(content, frame);
+            view.set_attached(true);
+        }
     }
 
     fn update_columns(&mut self, mtm: MainThreadMarker, gauges: &[(&Row, Slot)], now: SystemTime) {
@@ -2108,6 +2257,30 @@ mod tests {
         assert!(ticked.accessibility.contains("Week 41%, Opus 60%"));
         assert!(split.accessibility.contains("Opus 60%"));
         assert!(split.tips.iter().all(|(frame, _)| frame.origin.x != 74.0));
+    }
+
+    #[test]
+    fn menu_command_line_rows_get_a_terminal_button_clear_of_the_spinner() {
+        let claude = vendor_content(&row(Vendor::Claude, plans()), UNIX_EPOCH, true);
+        assert_eq!(claude.launch, Some(19.0));
+        assert_eq!(spinner_x(&claude), 290.0);
+        let button = launch_frame(19.0);
+        assert!(290.0 + 5.5 < button.origin.x, "spinner overlaps the button");
+        assert_eq!(button.origin.x + button.size.width, 324.0);
+
+        let deepseek = vendor_content(&row(Vendor::DeepSeek, balance()), UNIX_EPOCH, true);
+        assert_eq!(deepseek.launch, None);
+        assert_eq!(spinner_x(&deepseek), 314.0);
+
+        let api_key = vendor_content(&row(Vendor::Codex, Quota::NoPlanLimits), UNIX_EPOCH, false);
+        assert_eq!(api_key.launch, Some(21.0));
+        let text = api_key
+            .text
+            .iter()
+            .find(|text| text.value == "API key, no plan limits")
+            .unwrap();
+        assert!(text.frame.origin.x + text.frame.size.width <= 294.0);
+        assert_eq!(value_right(true, true), 280.0);
     }
 
     #[test]

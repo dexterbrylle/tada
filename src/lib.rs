@@ -1,6 +1,7 @@
 pub mod app;
 pub mod detect;
 pub mod icon;
+pub mod launch;
 pub mod menu;
 pub mod model;
 pub mod notify;

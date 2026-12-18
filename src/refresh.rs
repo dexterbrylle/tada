@@ -43,6 +43,8 @@ pub fn should_refresh(
 
 pub enum Event {
     Detected(Vec<Vendor>),
+    /// The command line tool found for each vendor that has one.
+    Programs(Vec<(Vendor, PathBuf)>),
     Started(Vendor),
     Finished(Vendor, Result<Reading, ProbeError>),
     Done(SystemTime),
@@ -99,6 +101,14 @@ impl Refresher {
         if redetect || pi_changed {
             emit(Event::Detected(
                 installed.iter().map(|item| item.vendor).collect(),
+            ));
+        }
+        if redetect {
+            emit(Event::Programs(
+                installed
+                    .iter()
+                    .filter_map(|item| Some((item.vendor, item.program.clone()?)))
+                    .collect(),
             ));
         }
 
@@ -186,7 +196,7 @@ pub fn apply(rows: &mut Vec<Row>, event: &Event) {
             }
             *rows = next;
         }
-        Event::Started(_) | Event::Done(_) => {}
+        Event::Started(_) | Event::Programs(_) | Event::Done(_) => {}
         Event::Finished(vendor, result) => {
             if let Some(row) = rows.iter_mut().find(|row| row.vendor == *vendor) {
                 match result {
@@ -368,7 +378,7 @@ mod tests {
                     finished.push(*vendor);
                 }
                 Event::Done(_) => done = true,
-                Event::Started(_) => {}
+                Event::Started(_) | Event::Programs(_) => {}
             }
             apply(&mut rows, &event);
         });

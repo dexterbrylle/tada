@@ -183,6 +183,10 @@ fn refresh(r: &mut Refresher, t: Trigger, rows: &mut Vec<Row>) -> Vec<Event> {
 fn describe(e: &Event) -> String {
     match e {
         Event::Detected(v) => format!("detected {v:?}"),
+        Event::Programs(p) => format!(
+            "programs {:?}",
+            p.iter().map(|(v, _)| *v).collect::<Vec<_>>()
+        ),
         Event::Started(v) => format!("start {v:?}"),
         Event::Finished(v, Ok(_)) => format!("ok {v:?}"),
         Event::Finished(v, Err(_)) => format!("err {v:?}"),
@@ -218,6 +222,7 @@ fn one_probe_at_a_time_in_vendor_order() {
     assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
     let seen: Vec<String> = events.iter().map(describe).collect();
     assert_eq!(seen[0], "detected [Claude, Codex, Antigravity, DeepSeek]");
+    assert_eq!(seen[1], "programs [Claude, Codex, Antigravity]");
     assert_eq!(seen.last().unwrap(), "done");
     let finished: Vec<&String> = seen
         .iter()
