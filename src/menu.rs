@@ -575,6 +575,35 @@ fn draw_capsule(part: Part, width: f64, height: f64, state: Preview, dark: bool)
     }
 }
 
+/// A model's own allowance on the same clock as the meter: a 2 x 10 pt mark
+/// at what it has left, with a thin rim so it reads on top of the fill.
+fn draw_tick(meter: NSRect, pct: u8, alpha: f64) {
+    let x = meter.origin.x + meter.size.width * f64::from(pct.min(100)) / 100.0;
+    let x = x.clamp(
+        meter.origin.x + 1.0,
+        meter.origin.x + meter.size.width - 1.0,
+    );
+    let mark = align_to_pixels(rect(x - 1.0, meter.origin.y - 2.0, 2.0, 10.0));
+    let rim = NSColor::windowBackgroundColor();
+    fill(
+        rect(mark.origin.x - 1.0, mark.origin.y - 1.0, 4.0, 12.0),
+        1.5,
+        &rim.colorWithAlphaComponent(0.7 * alpha),
+    );
+    let ink = if pct == 0 {
+        NSColor::tertiaryLabelColor()
+    } else if model::is_low_pct(pct) {
+        NSColor::systemRedColor()
+    } else {
+        NSColor::labelColor()
+    };
+    fill(
+        mark,
+        1.0,
+        &ink.colorWithAlphaComponent(ink.alphaComponent() * alpha),
+    );
+}
+
 fn draw_divider() {
     NSColor::separatorColor().setFill();
     let mut line = align_to_pixels(rect(INSET, 0.0, INNER, pixel_height()));
@@ -608,6 +637,8 @@ enum Graphic {
         pct: u8,
         red: bool,
         alpha: f64,
+        /// What other windows on the same clock have left, drawn as ticks.
+        ticks: Vec<u8>,
     },
     Gauge {
         vendor: Vendor,
@@ -628,6 +659,7 @@ impl Graphic {
                 pct,
                 red,
                 alpha,
+                ref ticks,
             } => {
                 let frame = align_to_pixels(from_top(rect(74.0, top + 7.0, 104.0, 6.0), height));
                 let portion = rect(
@@ -648,6 +680,9 @@ impl Graphic {
                         alpha,
                     )
                 });
+                for &tick in ticks {
+                    draw_tick(frame, tick, alpha);
+                }
             }
             Self::Gauge {
                 vendor,
@@ -888,6 +923,7 @@ fn metric_row(
     trailing: &str,
     trailing_ink: Ink,
     trailing_tip: impl FnOnce(bool) -> Option<String>,
+    ticks: Vec<u8>,
 ) {
     let regular = unsafe { NSFontWeightRegular };
     let label_frame = rect(16.0, top, 48.0, 20.0);
@@ -909,6 +945,7 @@ fn metric_row(
         pct,
         red,
         alpha,
+        ticks,
     });
     content.text(
         value,
@@ -930,11 +967,13 @@ fn metric_row(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn window_row(
     content: &mut Content,
     vendor: Vendor,
     pool: &Pool,
     window: &Window,
+    ticks: &[&Window],
     top: f64,
     now: i64,
     alpha: f64,
@@ -967,13 +1006,48 @@ fn window_row(
             Reset::At(_) => timefmt::reset_tooltip(&window.resets),
             _ => None,
         },
+        ticks.iter().map(|tick| tick.left_pct).collect(),
     );
     content
         .accessibility
         .push_str(&format!(", {label} {value}"));
+    if !ticks.is_empty() {
+        let mut tip = format!("All models: {}", left_text(window.left_pct));
+        for tick in ticks {
+            let name = tick.label.text();
+            tip.push_str(&format!("\n{name}: {}", left_text(tick.left_pct)));
+            content
+                .accessibility
+                .push_str(&format!(", {name} {}", value_text(tick.left_pct)));
+        }
+        if let Some(reset) = timefmt::reset_tooltip(&window.resets) {
+            tip.push('\n');
+            tip.push_str(&reset);
+        }
+        content.tips.push((rect(74.0, top, 104.0, 20.0), tip));
+    }
     if !reset.is_empty() {
         content.accessibility.push_str(&format!(", resets {reset}"));
     }
+}
+
+fn left_text(pct: u8) -> String {
+    if pct == 0 {
+        "used up".into()
+    } else {
+        format!("{pct}% left")
+    }
+}
+
+/// A single-model window drawn as a tick on its pool's Week meter rather than
+/// as a row of its own: one that resets at the same moment as the Week window.
+pub fn on_week_clock(pool: &Pool, window: &Window) -> bool {
+    matches!(window.label, model::Label::Other(_))
+        && !matches!(window.resets, Reset::Unknown)
+        && pool
+            .windows
+            .iter()
+            .any(|week| week.label == model::Label::Week && week.resets == window.resets)
 }
 
 fn credit_row(content: &mut Content, row: &Row, credits: &model::Credits, top: f64, alpha: f64) {
@@ -1021,6 +1095,7 @@ fn credit_row(content: &mut Content, row: &Row, credits: &model::Credits, top: f
         &trailing,
         if low { Ink::Red } else { Ink::Secondary },
         |_| None,
+        Vec::new(),
     );
     if let Some(tip) = tip {
         content.tips.push((rect(188.0, top, 132.0, 20.0), tip));
@@ -1088,15 +1163,30 @@ fn vendor_content(row: &Row, now: SystemTime, spinning: bool) -> Content {
                     content.accessibility.push_str(&format!(", {name}"));
                     top += 18.0;
                 }
-                for (index, window) in pool.windows.iter().enumerate() {
+                let ticks: Vec<&Window> = pool
+                    .windows
+                    .iter()
+                    .filter(|window| on_week_clock(pool, window))
+                    .collect();
+                let rows = pool
+                    .windows
+                    .iter()
+                    .filter(|window| !on_week_clock(pool, window));
+                for (index, window) in rows.enumerate() {
                     if index > 0 {
                         top += 2.0;
                     }
+                    let window_ticks: &[&Window] = if window.label == model::Label::Week {
+                        &ticks
+                    } else {
+                        &[]
+                    };
                     window_row(
                         &mut content,
                         row.vendor,
                         pool,
                         window,
+                        window_ticks,
                         top,
                         unix_seconds(now),
                         alpha,
@@ -1957,6 +2047,84 @@ mod tests {
 
     fn balance() -> Quota {
         Quota::Credits(model::Credits::prepaid_usd(301, true))
+    }
+
+    fn window(label: model::Label, left_pct: u8, resets: Reset, in_icon: bool) -> Window {
+        Window {
+            label,
+            left_pct,
+            resets,
+            in_icon,
+        }
+    }
+
+    fn claude_week(opus_resets: Reset) -> Quota {
+        Quota::Pools {
+            pools: vec![Pool {
+                name: None,
+                windows: vec![
+                    window(model::Label::FiveHour, 72, Reset::At(10_800), true),
+                    window(model::Label::Week, 41, Reset::At(600_000), true),
+                    window(model::Label::Other("Opus".into()), 60, opus_resets, false),
+                ],
+            }],
+            reset_credit: None,
+            extra_credits: None,
+        }
+    }
+
+    #[test]
+    fn menu_a_model_on_the_week_clock_is_a_tick_not_a_row() {
+        let ticked = vendor_content(
+            &row(Vendor::Claude, claude_week(Reset::At(600_000))),
+            UNIX_EPOCH,
+            false,
+        );
+        let split = vendor_content(
+            &row(Vendor::Claude, claude_week(Reset::At(700_000))),
+            UNIX_EPOCH,
+            false,
+        );
+        assert_eq!(split.height - ticked.height, 22.0, "one window row fewer");
+        let ticks: Vec<&Vec<u8>> = ticked
+            .graphics
+            .iter()
+            .filter_map(|graphic| match graphic {
+                Graphic::Meter { ticks, .. } => Some(ticks),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ticks, [&vec![], &vec![60]]);
+        let tip = ticked
+            .tips
+            .iter()
+            .find(|(frame, _)| frame.origin.x == 74.0)
+            .map(|(_, tip)| tip.as_str())
+            .unwrap();
+        assert!(
+            tip.starts_with("All models: 41% left\nOpus: 60% left\nResets "),
+            "{tip}"
+        );
+        assert!(ticked.accessibility.contains("Week 41%, Opus 60%"));
+        assert!(split.accessibility.contains("Opus 60%"));
+        assert!(split.tips.iter().all(|(frame, _)| frame.origin.x != 74.0));
+    }
+
+    #[test]
+    fn menu_an_unknown_reset_never_joins_the_week_meter() {
+        let quota = claude_week(Reset::Unknown);
+        let Quota::Pools { pools, .. } = &quota else {
+            unreachable!()
+        };
+        assert!(!on_week_clock(&pools[0], &pools[0].windows[2]));
+        let mut text = pools[0].clone();
+        text.windows[1].resets = Reset::Text("Sat".into());
+        text.windows[2].resets = Reset::Text("Sat".into());
+        assert!(on_week_clock(&text, &text.windows[2]));
+        assert!(
+            !on_week_clock(&text, &text.windows[1]),
+            "Week is never its own tick"
+        );
     }
 
     fn plans() -> Quota {

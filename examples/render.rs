@@ -80,7 +80,10 @@ impl Scenario {
                 balance(301),
             ],
             Self::Low => vec![
-                row(Vendor::Claude, pools(claude(12, 41, 80), None)),
+                row(
+                    Vendor::Claude,
+                    pools(with_opus(claude(12, 41, 80), 60), None),
+                ),
                 row(Vendor::Codex, pools(codex(63, 8, 185), None)),
                 row(Vendor::Antigravity, agy(72, 55, 160)),
                 balance(62),
@@ -162,6 +165,23 @@ fn plan(name: Option<&str>, session: Option<(u8, i64)>, week: (u8, i64)) -> Pool
         name: name.map(str::to_owned),
         windows,
     }
+}
+
+/// Claude's single-model weekly line, on the same clock as its Week window.
+fn with_opus(mut pool: Pool, left_pct: u8) -> Pool {
+    let resets = pool
+        .windows
+        .iter()
+        .find(|window| window.label == Label::Week)
+        .map(|window| window.resets.clone())
+        .expect("a plan has a Week window");
+    pool.windows.push(Window {
+        label: Label::Other("Opus".into()),
+        left_pct,
+        resets,
+        in_icon: false,
+    });
+    pool
 }
 
 fn pools(pool: Pool, reset_credit: Option<ResetCredit>) -> Quota {
