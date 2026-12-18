@@ -16,16 +16,21 @@ five or more tools you get up to three bars and one mark that sums up the rest.
 
 Click for a gauge per tool. Click a gauge, or "Show details", for every limit and when it resets.
 Numbers turn red at 14% left. A limit that is used up says so in grey, since there is nothing to do
-but wait.
+but wait. A model's own weekly limit, such as Claude's Opus line, is a mark on the Week bar at what
+that model has left.
+
+Under the gauges, one line counts your sessions in the last 24 hours on this Mac; hover it for each
+tool's count. The `>_` button on a tool's row, or **Open in Terminal**, starts that tool in a new
+Terminal window.
 
 It does one thing and stays small: a 0.6 MB native binary written in Rust, with no web view, no
 settings window and no account.
 
 | Tool | Shows | Read from |
 | --- | --- | --- |
-| Claude | 5-hour and weekly limits | `claude` (Claude Code) |
-| Codex | 5-hour and weekly limits | `codex` (Codex CLI) |
-| Antigravity | 5-hour and weekly limits, per model group | `agy` (Antigravity CLI) |
+| Claude | 5-hour and weekly limits, sessions and requests in the last 24h | `claude` (Claude Code) |
+| Codex | 5-hour and weekly limits, threads in the last 24h | `codex` (Codex CLI) |
+| Antigravity | 5-hour and weekly limits, per model group, conversations in the last 24h | `agy` (Antigravity CLI) |
 | DeepSeek | prepaid balance | API key saved in [Pi](https://pi.dev) |
 | Moonshot | prepaid balance | API key saved in Pi |
 
@@ -40,6 +45,16 @@ Tada stops reading Claude until you restart it.
 
 It reads one other value itself: the time of Claude's last real update, from `~/.claude.json`, so it can
 tell a repeated old number from a current one.
+
+The sessions line comes from the same programs. Claude's usage reply already counts the last 24
+hours. Tada asks Codex's app server for its thread list, from Codex's own index (`thread/list`), and
+runs `agy conversations list`, then counts what was touched in the last 24 hours. It reads only the
+times: the titles and previews in those replies are dropped, never stored or sent. A count that
+cannot be read is left out, and never affects the limits.
+
+To open a tool in Terminal, Tada writes a small script to
+`~/Library/Application Support/Tada/Terminal` and asks macOS to open it. It runs in Terminal, or in
+whichever app you set to open `.command` files, from your home folder, with no permission prompt.
 
 DeepSeek and Moonshot have no such program, so for those two Tada uses the API key that Pi keeps in
 `~/.pi/agent/auth.json`. Each key goes only to its own vendor, `api.deepseek.com` or
@@ -104,6 +119,7 @@ Codex
   Week     8% left  Sun 20 Dec
 DeepSeek
   $0.62 left
+Last 24h on this Mac: Claude 6 sessions, 65 requests · Codex 25 threads · Antigravity 14 conversations
 ```
 
 ## Development
@@ -126,6 +142,7 @@ make icon        # rebuild assets/Tada.icns from the SVG
 | `src/refresh.rs` | When to refresh, and how results update the rows |
 | `src/icon.rs`, `src/menu.rs`, `src/palette.rs` | Draws the icon and the menu |
 | `src/app.rs` | The status item, the timers and the menu actions |
+| `src/launch.rs` | Opens a tool in a terminal window |
 | `src/timefmt.rs`, `src/print.rs` | Dates and times, and `--print` |
 | `tests/fixtures/` | Real output from each tool, with personal details removed |
 
