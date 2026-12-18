@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::detect::{self, Installed};
-use crate::model::{ProbeError, Quota, Reading, Row, Vendor};
+use crate::model::{Activity, ProbeError, Quota, Reading, Row, Vendor};
 use crate::probe::{self, ProbeEnv};
 use crate::vendors::{antigravity, claude, codex, deepseek, moonshot};
 
@@ -47,6 +47,9 @@ pub enum Event {
     Programs(Vec<(Vendor, PathBuf)>),
     Started(Vendor),
     Finished(Vendor, Result<Reading, ProbeError>),
+    /// Sessions in the last 24 hours, read after a vendor's quota. Only sent
+    /// when the count could be read.
+    Activity(Vendor, Activity),
     Done(SystemTime),
 }
 
@@ -127,13 +130,20 @@ impl Refresher {
                     continue;
                 }
             }
-            let result = probe_vendor(item, &env);
+            let (result, output) = match probe_vendor(item, &env) {
+                Ok((reading, output)) => (Ok(reading), Some(output)),
+                Err(error) => (Err(error), None),
+            };
             if item.vendor == Vendor::Claude {
                 if let Err(ProbeError::NotFree(message)) = &result {
                     self.claude_paused = Some(message.clone());
                 }
             }
             emit(Event::Finished(item.vendor, result));
+            // Only after a good quota read, and never at its expense.
+            if let Some(activity) = output.and_then(|output| read_activity(item, &env, &output)) {
+                emit(Event::Activity(item.vendor, activity));
+            }
         }
         emit(Event::Done(SystemTime::now()));
     }
@@ -143,7 +153,26 @@ fn not_supported(vendor: Vendor) -> ProbeError {
     ProbeError::Failed(format!("{} is not supported", vendor.name()))
 }
 
-fn probe_vendor(item: &Installed, env: &ProbeEnv) -> Result<Reading, ProbeError> {
+/// Claude's count is in the quota reply. Codex and Antigravity each take one
+/// more short run of their own tool; any failure there just means no count.
+fn read_activity(item: &Installed, env: &ProbeEnv, quota_output: &[u8]) -> Option<Activity> {
+    match item.vendor {
+        Vendor::Claude => claude::activity(quota_output),
+        Vendor::Codex => {
+            let spec = codex::activity_spec(item.program.as_deref()?, env);
+            let output = probe::run_capped(&spec, codex::ACTIVITY_CAP).ok()?;
+            codex::parse_activity(&output, now_unix())
+        }
+        Vendor::Antigravity => {
+            let spec = antigravity::activity_spec(item.program.as_deref()?, env);
+            let output = probe::run_capped(&spec, antigravity::ACTIVITY_CAP).ok()?;
+            antigravity::parse_activity(&output, now_unix())
+        }
+        _ => None,
+    }
+}
+
+fn probe_vendor(item: &Installed, env: &ProbeEnv) -> Result<(Reading, Vec<u8>), ProbeError> {
     let program = || {
         item.program
             .as_deref()
@@ -174,7 +203,7 @@ fn probe_vendor(item: &Installed, env: &ProbeEnv) -> Result<Reading, ProbeError>
         }
         _ => SystemTime::now(),
     };
-    Ok(Reading { quota, read_at })
+    Ok((Reading { quota, read_at }, bytes))
 }
 
 pub fn apply(rows: &mut Vec<Row>, event: &Event) {
@@ -196,7 +225,7 @@ pub fn apply(rows: &mut Vec<Row>, event: &Event) {
             }
             *rows = next;
         }
-        Event::Started(_) | Event::Programs(_) | Event::Done(_) => {}
+        Event::Started(_) | Event::Programs(_) | Event::Activity(..) | Event::Done(_) => {}
         Event::Finished(vendor, result) => {
             if let Some(row) = rows.iter_mut().find(|row| row.vendor == *vendor) {
                 match result {
@@ -378,7 +407,7 @@ mod tests {
                     finished.push(*vendor);
                 }
                 Event::Done(_) => done = true,
-                Event::Started(_) | Event::Programs(_) => {}
+                Event::Started(_) | Event::Programs(_) | Event::Activity(..) => {}
             }
             apply(&mut rows, &event);
         });

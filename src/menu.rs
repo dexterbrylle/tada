@@ -15,7 +15,9 @@ use objc2_foundation::{
 };
 
 use crate::icon::{self, Slot};
-use crate::model::{self, Disclosure, Pool, ProbeError, Quota, Reset, Row, Vendor, Window};
+use crate::model::{
+    self, Activity, Disclosure, Pool, ProbeError, Quota, Reset, Row, Today, Vendor, Window,
+};
 use crate::palette::{self, Meter, Rgb, BAR_ALPHA, FAILED_ALPHA, ORB_ALPHA};
 use crate::timefmt;
 
@@ -127,7 +129,17 @@ pub fn preview_layout(
     now: SystemTime,
     preview: &Preview,
 ) -> (NSSize, Vec<(Part, NSRect)>) {
-    let (size, parts) = preview_content(rows, now, preview.disclosure);
+    preview_layout_with_activity(rows, &[], now, preview)
+}
+
+/// [`preview_layout`] with session counts for the Today line.
+pub fn preview_layout_with_activity(
+    rows: &[Row],
+    activity: &[(Vendor, Activity, SystemTime)],
+    now: SystemTime,
+    preview: &Preview,
+) -> (NSSize, Vec<(Part, NSRect)>) {
+    let (size, parts) = preview_content(rows, activity, now, preview.disclosure);
     (
         size,
         parts
@@ -140,7 +152,17 @@ pub fn preview_layout(
 /// Draws the same content as the live menu, with no background. Works on any
 /// thread, like [`icon::image`].
 pub fn preview(rows: &[Row], now: SystemTime, preview: &Preview) -> Retained<NSImage> {
-    let (size, parts) = preview_content(rows, now, preview.disclosure);
+    preview_with_activity(rows, &[], now, preview)
+}
+
+/// [`preview`] with session counts for the Today line.
+pub fn preview_with_activity(
+    rows: &[Row],
+    activity: &[(Vendor, Activity, SystemTime)],
+    now: SystemTime,
+    preview: &Preview,
+) -> Retained<NSImage> {
+    let (size, parts) = preview_content(rows, activity, now, preview.disclosure);
     let columns = parts
         .iter()
         .filter(|(part, _, _)| matches!(part, Part::Column(_)))
@@ -1349,6 +1371,50 @@ fn vendor_content(row: &Row, now: SystemTime, spinning: bool) -> Content {
     content
 }
 
+pub const TODAY_HEIGHT: f64 = 26.0;
+
+/// "Sessions in the last 24h" and the total, with each vendor's own count in
+/// the tooltip.
+fn today_content(today: &Today) -> Content {
+    let regular = unsafe { NSFontWeightRegular };
+    let medium = unsafe { NSFontWeightMedium };
+    let label = "Sessions in the last 24h";
+    let total = format!("{}{}", today.sessions, if today.more { "+" } else { "" });
+    let mut content = Content {
+        height: TODAY_HEIGHT,
+        divider: true,
+        accessibility: format!("{label}, {total}"),
+        ..Content::default()
+    };
+    content.text(
+        label,
+        rect(INSET, 5.0, 220.0, 16.0),
+        Style::prose(12.0, regular, Ink::Secondary),
+        NSTextAlignment::Left,
+    );
+    content.text(
+        &total,
+        rect(240.0, 5.0, 80.0, 16.0),
+        Style::digits(12.5, medium, Ink::Primary),
+        NSTextAlignment::Right,
+    );
+    let mut tip = Vec::new();
+    for (vendor, counts) in &today.vendors {
+        let line = format!(
+            "{}: {}",
+            vendor.name(),
+            model::activity_text(*vendor, counts)
+        );
+        content.accessibility.push_str(&format!(". {line}"));
+        tip.push(line);
+    }
+    tip.push("Counted on this Mac".into());
+    content
+        .tips
+        .push((rect(0.0, 0.0, WIDTH, TODAY_HEIGHT), tip.join("\n")));
+    content
+}
+
 fn empty_content() -> Content {
     let mut content = Content {
         accessibility: format!("No supported tools found. {EMPTY_BODY}"),
@@ -1796,6 +1862,7 @@ impl QuotaView {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Section {
     Gauge,
+    Today,
     Vendor(Vendor),
     Toggle,
     Empty,
@@ -1806,18 +1873,20 @@ impl Section {
         match self {
             Self::Vendor(vendor) => Part::Detail(vendor),
             Self::Toggle => Part::Toggle,
-            Self::Gauge | Self::Empty => Part::Empty,
+            Self::Gauge | Self::Today | Self::Empty => Part::Empty,
         }
     }
 
     fn content(
         self,
         rows: &[Row],
+        today: Option<&Today>,
         now: SystemTime,
         disclosure: Disclosure,
         busy: Option<Vendor>,
     ) -> Content {
         match self {
+            Self::Today => today.map(today_content).unwrap_or_default(),
             Self::Gauge => Content {
                 height: gauge_grid(visible_gauges(rows, now).len()).0,
                 divider: true,
@@ -1834,13 +1903,21 @@ impl Section {
     }
 }
 
-fn sections(rows: &[Row], disclosure: Disclosure, has_gauges: bool) -> Vec<Section> {
+fn sections(
+    rows: &[Row],
+    disclosure: Disclosure,
+    has_gauges: bool,
+    has_today: bool,
+) -> Vec<Section> {
     if rows.is_empty() {
         return vec![Section::Empty];
     }
     let mut sections = Vec::new();
     if has_gauges {
         sections.push(Section::Gauge);
+    }
+    if has_today {
+        sections.push(Section::Today);
     }
     sections.extend(
         model::detail_vendors(rows, disclosure)
@@ -1876,13 +1953,15 @@ fn disclosure_after_press(
 
 fn preview_content(
     rows: &[Row],
+    activity: &[(Vendor, Activity, SystemTime)],
     now: SystemTime,
     disclosure: Disclosure,
 ) -> (NSSize, Vec<(Part, NSRect, Content)>) {
     let gauges = visible_gauges(rows, now);
+    let today = model::today(rows, activity, now);
     let mut parts = Vec::new();
     let mut top = 0.0;
-    for section in sections(rows, disclosure, !gauges.is_empty()) {
+    for section in sections(rows, disclosure, !gauges.is_empty(), today.is_some()) {
         if section == Section::Gauge {
             let (strip, cells) = gauge_grid(gauges.len());
             for ((row, slot), cell) in gauges.iter().zip(cells) {
@@ -1894,7 +1973,7 @@ fn preview_content(
             }
             top += strip;
         } else {
-            let content = section.content(rows, now, disclosure, None);
+            let content = section.content(rows, today.as_ref(), now, disclosure, None);
             let height = content.height;
             parts.push((section.part(), rect(0.0, top, WIDTH, height), content));
             top += height;
@@ -1967,13 +2046,15 @@ impl MenuContent {
         mtm: MainThreadMarker,
         menu: &NSMenu,
         rows: &[Row],
+        activity: &[(Vendor, Activity, SystemTime)],
         now: SystemTime,
         busy: Option<Vendor>,
     ) {
         let gauges = visible_gauges(rows, now);
+        let today = model::today(rows, activity, now);
         let disclosure = reconcile_disclosure(self.interaction.disclosure.get(), &gauges);
         self.interaction.set_disclosure(disclosure);
-        let wanted = sections(rows, disclosure, !gauges.is_empty());
+        let wanted = sections(rows, disclosure, !gauges.is_empty(), today.is_some());
         let has_vendor = |section| matches!(section, Section::Vendor(vendor) if rows.iter().any(|row| row.vendor == vendor));
         let mut index = 0;
         while index < self.items.len() {
@@ -1991,7 +2072,7 @@ impl MenuContent {
         self.folded.retain(|item| has_vendor(item.section));
 
         for (index, section) in wanted.into_iter().enumerate() {
-            let content = section.content(rows, now, disclosure, busy);
+            let content = section.content(rows, today.as_ref(), now, disclosure, busy);
             let frame = rect(0.0, 0.0, WIDTH, content.height);
             if self
                 .items
@@ -2281,6 +2362,45 @@ mod tests {
             .unwrap();
         assert!(text.frame.origin.x + text.frame.size.width <= 294.0);
         assert_eq!(value_right(true, true), 280.0);
+    }
+
+    #[test]
+    fn menu_the_today_line_names_each_vendors_count_in_its_tooltip() {
+        let counts = |sessions, requests| model::Activity {
+            sessions,
+            more: false,
+            requests,
+        };
+        let today = Today {
+            sessions: 45,
+            more: true,
+            vendors: vec![
+                (Vendor::Claude, counts(6, Some(65))),
+                (
+                    Vendor::Codex,
+                    model::Activity {
+                        more: true,
+                        ..counts(25, None)
+                    },
+                ),
+            ],
+        };
+        let content = today_content(&today);
+        assert_eq!(content.height, TODAY_HEIGHT);
+        let texts: Vec<&str> = content
+            .text
+            .iter()
+            .map(|text| text.value.as_str())
+            .collect();
+        assert_eq!(texts, ["Sessions in the last 24h", "45+"]);
+        assert_eq!(
+            content.tips[0].1,
+            "Claude: 6 sessions, 65 requests\nCodex: 25+ threads\nCounted on this Mac"
+        );
+        assert_eq!(
+            content.accessibility,
+            "Sessions in the last 24h, 45+. Claude: 6 sessions, 65 requests. Codex: 25+ threads"
+        );
     }
 
     #[test]

@@ -225,6 +225,7 @@ fn spawn_reader(
     mut stdout: impl Read + Send + 'static,
     shared: Arc<(Mutex<Shared>, Condvar)>,
     done: Option<fn(&[u8]) -> bool>,
+    cap: usize,
 ) {
     thread::spawn(move || {
         let mut chunk = [0u8; 8192];
@@ -236,7 +237,7 @@ fn spawn_reader(
                     let capped = {
                         let mut state = shared.0.lock().unwrap();
                         let start = state.out.len();
-                        if start + n > OUTPUT_CAP {
+                        if start + n > cap {
                             state.capped = true;
                         } else {
                             state.out.extend_from_slice(&chunk[..n]);
@@ -267,6 +268,12 @@ fn spawn_reader(
 }
 
 pub fn run(spec: &ProbeSpec) -> Result<Vec<u8>, ProbeError> {
+    run_capped(spec, OUTPUT_CAP)
+}
+
+/// [`run`] with another limit on the output, for a reply known to be larger
+/// than a quota reading.
+pub fn run_capped(spec: &ProbeSpec, cap: usize) -> Result<Vec<u8>, ProbeError> {
     let cancellation = Cancellation::current();
     let cancelled = || cancellation.as_ref().is_some_and(|token| token.requested());
     let cancelled_error = || ProbeError::Failed("Probe cancelled".into());
@@ -351,7 +358,7 @@ pub fn run(spec: &ProbeSpec) -> Result<Vec<u8>, ProbeError> {
         _ => None,
     };
     if let Some(stdout) = child.stdout.take() {
-        spawn_reader(stdout, Arc::clone(&shared), done);
+        spawn_reader(stdout, Arc::clone(&shared), done, cap);
     }
 
     let waiter_shared = Arc::clone(&shared);
@@ -446,7 +453,7 @@ pub fn run(spec: &ProbeSpec) -> Result<Vec<u8>, ProbeError> {
     if capped {
         return Err(ProbeError::Failed(format!(
             "{name}: output over the {} KB cap",
-            OUTPUT_CAP / 1024
+            cap / 1024
         )));
     }
     match status {
@@ -673,6 +680,7 @@ mod tests {
                 );
                 bytes.ends_with(b"reply split across reads")
             }),
+            OUTPUT_CAP,
         );
         let state = shared
             .1

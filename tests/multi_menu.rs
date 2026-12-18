@@ -533,3 +533,42 @@ fn extra_credits_is_red_only_when_low_and_leaves_the_gauge_and_icon_alone() {
         assert_red_text(&band(&low), "a low credit note");
     });
 }
+
+#[test]
+fn the_today_line_sits_under_the_gauges_only_with_a_fresh_count() {
+    let rows = many(3);
+    let counts = Activity {
+        sessions: 6,
+        more: false,
+        requests: Some(65),
+    };
+    let fresh = [(rows[0].vendor, counts, at(NOW))];
+    let (size, parts) =
+        menu::preview_layout_with_activity(&rows, &fresh, at(NOW), &Preview::default());
+    let (_, cells) = cells(3);
+    let mut want: Vec<(Part, NSRect)> = rows
+        .iter()
+        .zip(&cells)
+        .map(|(row, c)| (Part::Column(row.vendor), frame(c.0, c.1, c.2, c.3)))
+        .collect();
+    want.push((Part::Empty, frame(0.0, 116.0, WIDTH, menu::TODAY_HEIGHT)));
+    want.push((
+        Part::Toggle,
+        frame(0.0, 116.0 + menu::TODAY_HEIGHT, WIDTH, TOGGLE),
+    ));
+    assert_eq!(parts, want);
+    assert_eq!(size, NSSize::new(WIDTH, 116.0 + 26.0 + TOGGLE));
+
+    // A count over an hour old, or for a vendor not in the menu, shows nothing.
+    for activity in [
+        [(rows[0].vendor, counts, at(NOW - 3601))],
+        [(Vendor::Moonshot, counts, at(NOW))],
+    ] {
+        let (size, _) =
+            menu::preview_layout_with_activity(&rows, &activity, at(NOW), &Preview::default());
+        assert_eq!(size, NSSize::new(WIDTH, 116.0 + TOGGLE));
+    }
+    // Nothing at all without vendors.
+    let (_, parts) = menu::preview_layout_with_activity(&[], &fresh, at(NOW), &Preview::default());
+    assert_eq!(parts.len(), 1);
+}

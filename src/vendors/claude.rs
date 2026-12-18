@@ -4,7 +4,7 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
 
-use crate::model::{Label, Pool, ProbeError, Quota, Reset, Window};
+use crate::model::{Activity, Label, Pool, ProbeError, Quota, Reset, Window};
 use crate::probe::{ProbeEnv, ProbeInput, ProbeSpec, TIMEOUT};
 use crate::timefmt::parse_claude_when;
 
@@ -247,6 +247,47 @@ pub fn parse(bytes: &[u8], now: i64) -> Result<Quota, ProbeError> {
         }],
         reset_credit: None,
         extra_credits: None,
+    })
+}
+
+fn count(text: &str) -> Option<u32> {
+    let digits: String = text.chars().filter(|ch| *ch != ',').collect();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// The "Last 24h · 65 requests · 6 sessions" line at the end of the usage
+/// reply, which Claude counts for this Mac only. `None` when the reply is not
+/// a free reading or has no such line.
+pub fn activity(bytes: &[u8]) -> Option<Activity> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let object = value.as_object()?;
+    if number(object.get("num_turns"))? != 0.0 || number(object.get("total_cost_usd"))? != 0.0 {
+        return None;
+    }
+    let result = object.get("result")?.as_str()?;
+    let line = result
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix("Last 24h"))?;
+    let mut sessions = None;
+    let mut requests = None;
+    for segment in line.split('·').map(str::trim) {
+        let Some((number, word)) = segment.split_once(' ') else {
+            continue;
+        };
+        match word.trim() {
+            "session" | "sessions" => sessions = Some(count(number)?),
+            "request" | "requests" => requests = Some(count(number)?),
+            _ => {}
+        }
+    }
+    Some(Activity {
+        sessions: sessions?,
+        more: false,
+        requests,
     })
 }
 

@@ -127,8 +127,10 @@ impl Fakes {
         self.h.script(
             "bin/codex",
             &format!(
-                "{}\nwhile read -r line; do\n  case \"$line\" in *rateLimits*) break ;; esac\ndone\n\
-                 {}\n/bin/cat {}\nexec /bin/sleep 30",
+                "{}\nwhile read -r line; do\n  case \"$line\" in *rateLimits*|*thread/list*) break ;; esac\ndone\n\
+                 {}\ncase \"$line\" in\n  *thread/list*) echo '{{\"id\":2,\"result\":{{\"data\":\
+                 [{{\"updatedAt\":'$(/bin/date +%s)'}}],\"nextCursor\":null}}}}' ;;\n  \
+                 *) /bin/cat {} ;;\nesac\nexec /bin/sleep 30",
                 self.enter("codex"),
                 self.leave(),
                 self.p("out/codex")
@@ -141,7 +143,10 @@ impl Fakes {
         self.h.script(
             "bin/agy",
             &format!(
-                "{}\n{}\n/bin/cat {}",
+                "{}\n{}\nif [ \"$1\" = conversations ]; then\n  \
+                 echo 'Saved conversations: 1 (total 1.0 KB)'\n  \
+                 echo \"00000000-0000-0000-0000-000000000000  1.0 KB    $(/bin/date '+%Y-%m-%d %H:%M')  idle    Test\"\n\
+                 else /bin/cat {}; fi",
                 self.enter("agy"),
                 self.leave(),
                 self.p("out/agy")
@@ -190,6 +195,7 @@ fn describe(e: &Event) -> String {
         Event::Started(v) => format!("start {v:?}"),
         Event::Finished(v, Ok(_)) => format!("ok {v:?}"),
         Event::Finished(v, Err(_)) => format!("err {v:?}"),
+        Event::Activity(v, a) => format!("activity {v:?} {}", a.sessions),
         Event::Done(_) => "done".into(),
     }
 }
@@ -234,7 +240,13 @@ fn one_probe_at_a_time_in_vendor_order() {
         let i = seen.iter().position(|e| *e == format!("ok {v}")).unwrap();
         assert_eq!(seen[i - 1], format!("start {v}"), "{seen:?}");
     }
-    assert_eq!(f.log(), ["claude", "codex", "agy"]);
+    // Codex and Antigravity each run once more, to count sessions.
+    assert_eq!(f.log(), ["claude", "codex", "codex", "agy", "agy"]);
+    let activity: Vec<&String> = seen.iter().filter(|e| e.starts_with("activity ")).collect();
+    assert_eq!(
+        activity,
+        ["activity Claude 6", "activity Codex 1", "activity Antigravity 1"]
+    );
     assert_eq!(vendors(&rows), FOUR);
     assert_eq!(
         rows[3].error,

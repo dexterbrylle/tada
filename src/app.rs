@@ -28,7 +28,7 @@ use objc2_service_management::{SMAppService, SMAppServiceStatus};
 use crate::icon::{self, Slot};
 use crate::launch;
 use crate::menu::{self, MenuContent, Part};
-use crate::model::{self, Row, Vendor};
+use crate::model::{self, Activity, Row, Vendor};
 use crate::notify::{BannerHost, QuotaNotifier};
 use crate::probe::{self, Cancellation};
 use crate::refresh::{self, Event, Refresher, Trigger};
@@ -264,6 +264,7 @@ struct State {
     requests: Sender<Trigger>,
     events: Receiver<Event>,
     rows: Vec<Row>,
+    activity: Vec<(Vendor, Activity, SystemTime)>,
     slots: Vec<Slot>,
     accessibility_label: String,
     finished: Option<SystemTime>,
@@ -375,7 +376,7 @@ impl State {
     fn update_menu(&mut self, mtm: MainThreadMarker, now: SystemTime) {
         let spinner = if self.open { self.probing } else { None };
         self.content
-            .update(mtm, &self.menu, &self.rows, now, spinner);
+            .update(mtm, &self.menu, &self.rows, &self.activity, now, spinner);
         self.sync_spinner();
     }
 
@@ -427,6 +428,10 @@ impl State {
                 }
                 Event::Finished(..) => {
                     self.probing = None;
+                }
+                Event::Activity(vendor, counts) => {
+                    self.activity.retain(|(held, _, _)| *held != vendor);
+                    self.activity.push((vendor, counts, SystemTime::now()));
                 }
                 Event::Programs(programs) => {
                     self.programs = programs;
@@ -744,6 +749,7 @@ pub fn run() {
             requests,
             events,
             rows: Vec::new(),
+            activity: Vec::new(),
             slots: Vec::new(),
             accessibility_label: String::new(),
             finished: None,

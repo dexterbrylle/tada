@@ -256,3 +256,55 @@ fn command_is_exactly_the_spec_one() {
     assert_eq!(s.work_dir, env.work_dir);
     assert_eq!(s.timeout, TIMEOUT);
 }
+
+// ---------------------------------------------------------------- last 24 hours
+
+fn counts(result: &str) -> Option<Activity> {
+    ai_quota::vendors::claude::activity(&with("result", json!(result)))
+}
+
+#[test]
+fn the_last_24h_line_gives_sessions_and_requests() {
+    assert_eq!(
+        ai_quota::vendors::claude::activity(REAL),
+        Some(Activity {
+            sessions: 6,
+            more: false,
+            requests: Some(65),
+        })
+    );
+    assert_eq!(
+        counts("Last 24h · 1 request · 1 session"),
+        Some(Activity {
+            sessions: 1,
+            more: false,
+            requests: Some(1),
+        })
+    );
+    assert_eq!(
+        counts("Last 24h · 1,204 requests · 31 sessions").map(|a| (a.sessions, a.requests)),
+        Some((31, Some(1204)))
+    );
+    assert_eq!(
+        counts("  Last 24h · 3 sessions").map(|a| (a.sessions, a.requests)),
+        Some((3, None))
+    );
+}
+
+#[test]
+fn no_session_count_is_no_activity() {
+    for result in [
+        "Current session: 16% used",
+        "Last 24h · 65 requests",
+        "Last 24h · many requests · 6 sessions",
+        "Last 24h · 65 requests · -6 sessions",
+    ] {
+        assert_eq!(counts(result), None, "{result}");
+    }
+}
+
+#[test]
+fn a_read_that_was_not_free_gives_no_activity() {
+    assert_eq!(ai_quota::vendors::claude::activity(NOT_FREE), None);
+    assert_eq!(ai_quota::vendors::claude::activity(b"not json"), None);
+}

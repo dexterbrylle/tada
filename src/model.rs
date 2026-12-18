@@ -143,6 +143,76 @@ pub struct Reading {
     pub read_at: SystemTime,
 }
 
+/// How much a vendor's tool was used on this Mac in the last 24 hours, as its
+/// own command line tool counts it. A session is a Claude session, a Codex
+/// thread or an Antigravity conversation that was active in that time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Activity {
+    pub sessions: u32,
+    /// The count stopped at a page limit, so there may be more.
+    pub more: bool,
+    /// Claude also counts requests.
+    pub requests: Option<u32>,
+}
+
+/// The sessions in the last 24 hours across vendors, for the line under the
+/// gauges.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Today {
+    pub sessions: u32,
+    pub more: bool,
+    pub vendors: Vec<(Vendor, Activity)>,
+}
+
+/// Counts read within the last hour, for the vendors in the menu, in menu
+/// order. `None` when no vendor has one.
+pub fn today(
+    rows: &[Row],
+    activity: &[(Vendor, Activity, SystemTime)],
+    now: SystemTime,
+) -> Option<Today> {
+    let vendors: Vec<(Vendor, Activity)> = rows
+        .iter()
+        .filter_map(|row| {
+            activity
+                .iter()
+                .find(|(vendor, _, read_at)| *vendor == row.vendor && !is_stale(*read_at, now))
+                .map(|(vendor, counts, _)| (*vendor, *counts))
+        })
+        .collect();
+    if vendors.is_empty() {
+        return None;
+    }
+    Some(Today {
+        sessions: vendors
+            .iter()
+            .fold(0u32, |sum, (_, counts)| sum.saturating_add(counts.sessions)),
+        more: vendors.iter().any(|(_, counts)| counts.more),
+        vendors,
+    })
+}
+
+/// "6 sessions, 65 requests", in the vendor's own word for a session.
+pub fn activity_text(vendor: Vendor, activity: &Activity) -> String {
+    let (one, many) = match vendor {
+        Vendor::Codex => ("thread", "threads"),
+        Vendor::Antigravity => ("conversation", "conversations"),
+        _ => ("session", "sessions"),
+    };
+    let plus = if activity.more { "+" } else { "" };
+    let word = if activity.sessions == 1 && !activity.more {
+        one
+    } else {
+        many
+    };
+    let mut text = format!("{}{plus} {word}", activity.sessions);
+    if let Some(requests) = activity.requests {
+        let word = if requests == 1 { "request" } else { "requests" };
+        text.push_str(&format!(", {requests} {word}"));
+    }
+    text
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProbeError {
     Failed(String),

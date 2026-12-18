@@ -179,3 +179,83 @@ fn done_only_once_reply_2_arrives() {
     assert!(done(REAL.as_bytes()));
     assert!(done(API_KEY), "an error reply is also the reply");
 }
+
+// ---------------------------------------------------------------- threads in the last 24 hours
+
+const NOW: i64 = 1_797_170_400;
+
+fn threads(updated: &[i64], next: Value) -> Vec<u8> {
+    let data: Vec<Value> = updated
+        .iter()
+        .map(|at| json!({"id": "t", "updatedAt": at, "preview": "\"id\":2 text"}))
+        .collect();
+    let reply = json!({"id": 2, "result": {"data": data, "nextCursor": next}});
+    format!(
+        "{{\"id\":1,\"result\":{{}}}}\n{{\"method\":\"thread/started\",\"params\":{{}}}}\n{reply}\n"
+    )
+    .into_bytes()
+}
+
+#[test]
+fn threads_updated_in_the_last_day_are_counted() {
+    use ai_quota::vendors::codex::parse_activity;
+    let day = 24 * 60 * 60;
+    let bytes = threads(&[NOW - 10, NOW - day, NOW - day - 1, NOW - 9 * day], json!("c"));
+    assert_eq!(
+        parse_activity(&bytes, NOW),
+        Some(Activity {
+            sessions: 2,
+            more: false,
+            requests: None,
+        })
+    );
+    assert_eq!(parse_activity(&threads(&[], Value::Null), NOW).unwrap().sessions, 0);
+}
+
+#[test]
+fn a_full_page_of_recent_threads_may_have_more() {
+    use ai_quota::vendors::codex::parse_activity;
+    let recent = vec![NOW - 5; 100];
+    assert!(parse_activity(&threads(&recent, json!("next")), NOW).unwrap().more);
+    assert!(!parse_activity(&threads(&recent, Value::Null), NOW).unwrap().more);
+    assert!(!parse_activity(&threads(&recent[..99], json!("next")), NOW).unwrap().more);
+}
+
+#[test]
+fn an_error_or_odd_thread_reply_is_no_activity() {
+    use ai_quota::vendors::codex::parse_activity;
+    let error = b"{\"id\":2,\"error\":{\"code\":-32601,\"message\":\"unknown method\"}}\n";
+    assert_eq!(parse_activity(error, NOW), None);
+    assert_eq!(parse_activity(b"{\"id\":2,\"result\":{}}\n", NOW), None);
+    assert_eq!(parse_activity(b"", NOW), None);
+    // A thread without a time is not counted, rather than failing the count.
+    let odd = b"{\"id\":2,\"result\":{\"data\":[{\"updatedAt\":\"soon\"},{}]}}\n";
+    assert_eq!(parse_activity(odd, NOW).unwrap().sessions, 0);
+}
+
+#[test]
+fn the_thread_probe_asks_codex_for_its_index_only() {
+    let env = ProbeEnv {
+        home: PathBuf::from("/Users/u"),
+        work_dir: PathBuf::from("/w"),
+    };
+    let spec = ai_quota::vendors::codex::activity_spec(&PathBuf::from("/bin/codex"), &env);
+    assert_eq!(spec.args, [OsString::from("app-server")]);
+    let ProbeInput::Interactive { bytes, done } = spec.input else {
+        panic!("expected an interactive probe");
+    };
+    let request = String::from_utf8(bytes).unwrap();
+    let list = request
+        .lines()
+        .map(value)
+        .find(|v| v["method"] == "thread/list")
+        .unwrap();
+    assert_eq!(list["id"], 2);
+    assert_eq!(list["params"]["useStateDbOnly"], true);
+    assert_eq!(list["params"]["sourceKinds"], json!(["cli", "vscode", "exec"]));
+    assert!(!request.contains("turn/start"));
+    // Done only once the whole reply line has arrived.
+    let reply = threads(&[NOW], Value::Null);
+    assert!(done(&reply));
+    assert!(!done(&reply[..reply.len() - 1]));
+}

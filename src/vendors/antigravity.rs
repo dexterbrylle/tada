@@ -1,11 +1,12 @@
 use std::ffi::OsString;
 use std::path::Path;
+use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::model::{Label, Pool, ProbeError, Quota, Reset, Window};
+use crate::model::{Activity, Label, Pool, ProbeError, Quota, Reset, Window};
 use crate::probe::{ProbeEnv, ProbeInput, ProbeSpec, TIMEOUT};
-use crate::timefmt::parse_rfc3339;
+use crate::timefmt::{local_minute, parse_rfc3339};
 
 fn failed(reason: &str) -> ProbeError {
     ProbeError::Failed(reason.to_string())
@@ -129,6 +130,82 @@ pub fn parse(bytes: &[u8]) -> Result<Quota, ProbeError> {
         pools,
         reset_credit: None,
         extra_credits: None,
+    })
+}
+
+/// Every saved conversation, oldest first: `--sort age` lists the newest last,
+/// so a limit would cut off the ones this counts.
+pub fn activity_spec(program: &Path, env: &ProbeEnv) -> ProbeSpec {
+    let args = ["conversations", "list", "--limit", "0", "--sort", "age"];
+    ProbeSpec {
+        program: program.to_path_buf(),
+        args: args.iter().map(OsString::from).collect(),
+        env: vec![(OsString::from("HOME"), env.home.as_os_str().to_os_string())],
+        work_dir: env.work_dir.clone(),
+        input: ProbeInput::Null,
+        timeout: Duration::from_secs(10),
+    }
+}
+
+/// About 120 bytes a conversation, so this holds many thousands.
+pub const ACTIVITY_CAP: usize = 2 * 1024 * 1024;
+
+fn is_uuid(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(index, &byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+fn is_date(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 10
+        && bytes.iter().enumerate().all(|(index, &byte)| match index {
+            4 | 7 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
+}
+
+fn is_time(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 5 && bytes[2] == b':' && [0, 1, 3, 4].iter().all(|&i| bytes[i].is_ascii_digit())
+}
+
+/// When a conversation row was last modified, as local "YYYY-MM-DD HH:MM". Only
+/// the id, size and time columns are read; the title after them never is.
+fn modified(line: &str) -> Option<String> {
+    let mut tokens = line.split_whitespace();
+    if !is_uuid(tokens.next()?) {
+        return None;
+    }
+    // The size is a number and a unit, "896.0 KB".
+    let mut tokens = tokens.skip(2);
+    let (date, time) = (tokens.next()?, tokens.next()?);
+    (is_date(date) && is_time(time)).then(|| format!("{date} {time}"))
+}
+
+/// Conversations modified in the 24 hours before `now`, from the
+/// `conversations list` table. `None` when the output is not that table.
+pub fn parse_activity(bytes: &[u8], now: i64) -> Option<Activity> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if !text
+        .lines()
+        .any(|line| line.trim_start().starts_with("Saved conversations:"))
+    {
+        return None;
+    }
+    let since = local_minute(now - 24 * 60 * 60);
+    let sessions = text
+        .lines()
+        .filter_map(modified)
+        .filter(|at| *at >= since)
+        .count();
+    Some(Activity {
+        sessions: u32::try_from(sessions).ok()?,
+        more: false,
+        requests: None,
     })
 }
 

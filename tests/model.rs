@@ -202,3 +202,60 @@ fn error_line_for_each_kind() {
     r.error = Some(ProbeError::Failed("boom".into()));
     assert_eq!(error_line(&r).as_deref(), Some("Could not read Antigravity."));
 }
+
+// ---------------------------------------------------------------- today
+
+fn counts(sessions: u32) -> Activity {
+    Activity {
+        sessions,
+        more: false,
+        requests: None,
+    }
+}
+
+#[test]
+fn today_sums_fresh_counts_for_vendors_in_the_menu_in_menu_order() {
+    let rows = vec![
+        row(Vendor::Claude, percent(50), NOW),
+        row(Vendor::Codex, percent(50), NOW),
+        row(Vendor::Antigravity, percent(50), NOW),
+    ];
+    let activity = vec![
+        (Vendor::Antigravity, counts(14), at(NOW - 60)),
+        (Vendor::Claude, Activity { requests: Some(65), ..counts(6) }, at(NOW)),
+        // Over an hour old: dropped.
+        (Vendor::Codex, counts(5), at(NOW - 3601)),
+        // Not in the menu any more: dropped.
+        (Vendor::Moonshot, counts(9), at(NOW)),
+    ];
+    let line = today(&rows, &activity, at(NOW)).unwrap();
+    assert_eq!(line.sessions, 20);
+    assert!(!line.more);
+    assert_eq!(
+        line.vendors.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
+        [Vendor::Claude, Vendor::Antigravity]
+    );
+    assert_eq!(today(&rows, &[], at(NOW)), None);
+    assert_eq!(today(&rows, &activity[2..3], at(NOW)), None);
+}
+
+#[test]
+fn a_capped_count_makes_the_total_open_ended() {
+    let rows = vec![row(Vendor::Codex, percent(50), NOW)];
+    let activity = vec![(Vendor::Codex, Activity { more: true, ..counts(100) }, at(NOW))];
+    let line = today(&rows, &activity, at(NOW)).unwrap();
+    assert!(line.more);
+    assert_eq!(activity_text(Vendor::Codex, &line.vendors[0].1), "100+ threads");
+}
+
+#[test]
+fn activity_reads_in_each_vendors_own_words() {
+    let claude = Activity { requests: Some(65), ..counts(6) };
+    assert_eq!(activity_text(Vendor::Claude, &claude), "6 sessions, 65 requests");
+    assert_eq!(
+        activity_text(Vendor::Claude, &Activity { requests: Some(1), ..counts(1) }),
+        "1 session, 1 request"
+    );
+    assert_eq!(activity_text(Vendor::Codex, &counts(1)), "1 thread");
+    assert_eq!(activity_text(Vendor::Antigravity, &counts(0)), "0 conversations");
+}

@@ -328,6 +328,13 @@ pub fn reset_tooltip(reset: &Reset) -> Option<String> {
     }
 }
 
+/// Local "YYYY-MM-DD HH:MM", the form Antigravity lists conversation times in.
+/// Two such strings compare in time order.
+pub fn local_minute(t: i64) -> String {
+    let (year, month, day, hour, minute, _, _) = local_fields(t);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
 pub fn hhmm(t: i64) -> String {
     let (_, _, _, hour, minute, _, _) = local_fields(t);
     format!("{hour:02}:{minute:02}")

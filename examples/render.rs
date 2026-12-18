@@ -1,11 +1,11 @@
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ai_quota::model::{
-    CreditKind, Credits, Currency, Disclosure, Label, Pool, ProbeError, Quota, Reading, Reset,
-    ResetCredit, Row, Vendor, Window,
+    Activity, CreditKind, Credits, Currency, Disclosure, Label, Pool, ProbeError, Quota, Reading,
+    Reset, ResetCredit, Row, Vendor, Window,
 };
 use ai_quota::{icon, menu};
 use block2::RcBlock;
@@ -47,6 +47,23 @@ impl Scenario {
             Self::Six => "six",
             Self::Eight => "eight",
             Self::Empty => "empty",
+        }
+    }
+
+    /// Made-up session counts for the Today line, in the screenshot scenarios.
+    fn activity(self, now: SystemTime) -> Vec<(Vendor, Activity, SystemTime)> {
+        let counts = |sessions, requests| Activity {
+            sessions,
+            more: false,
+            requests,
+        };
+        match self {
+            Self::Today | Self::Low | Self::Five | Self::Six | Self::Eight => vec![
+                (Vendor::Claude, counts(6, Some(65)), now),
+                (Vendor::Codex, counts(25, None), now),
+                (Vendor::Antigravity, counts(14, None), now),
+            ],
+            Self::Failed | Self::Fewer | Self::Empty => Vec::new(),
         }
     }
 
@@ -341,7 +358,8 @@ fn render(out: &Path, scenario: Scenario, dark: bool) -> io::Result<()> {
                         },
                     ),
                 ] {
-                    let image = menu::preview(&rows, now, &state);
+                    let image =
+                        menu::preview_with_activity(&rows, &scenario.activity(now), now, &state);
                     for (scale, resolution) in [(2.0, ""), (1.0, "-1x")] {
                         write_png(
                             &out.join(format!("{prefix}-menu{suffix}{resolution}.png")),

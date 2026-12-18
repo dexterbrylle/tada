@@ -83,10 +83,15 @@ fn report(rows: &[Row], now: i64) -> String {
 pub fn run(home: PathBuf) -> i32 {
     let mut refresher = Refresher::new(home);
     let mut rows: Vec<Row> = Vec::new();
+    let mut activity = Vec::new();
     let mut read_any = false;
     refresher.run_once(Trigger::Launch, &mut |event| {
-        if let Event::Finished(_, Ok(_)) = &event {
-            read_any = true;
+        match &event {
+            Event::Finished(_, Ok(_)) => read_any = true,
+            Event::Activity(vendor, counts) => {
+                activity.push((*vendor, *counts, SystemTime::now()));
+            }
+            _ => {}
         }
         refresh::apply(&mut rows, &event);
     });
@@ -96,6 +101,20 @@ pub fn run(home: PathBuf) -> i32 {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     print!("{}", report(&rows, now));
+    if let Some(today) = crate::model::today(&rows, &activity, SystemTime::now()) {
+        let vendors: Vec<String> = today
+            .vendors
+            .iter()
+            .map(|(vendor, counts)| {
+                format!(
+                    "{} {}",
+                    vendor.name(),
+                    crate::model::activity_text(*vendor, counts)
+                )
+            })
+            .collect();
+        println!("Last 24h on this Mac: {}", vendors.join(" · "));
+    }
 
     if read_any {
         0

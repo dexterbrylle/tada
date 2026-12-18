@@ -3,7 +3,9 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::model::{Label, Pool, ProbeError, Quota, Reset, ResetCredit, Window};
+use std::time::Duration;
+
+use crate::model::{Activity, Label, Pool, ProbeError, Quota, Reset, ResetCredit, Window};
 use crate::probe::{ProbeEnv, ProbeInput, ProbeSpec, TIMEOUT};
 
 // The API-key output shape for Quota::NoPlanLimits is unverified: it is
@@ -160,6 +162,76 @@ pub fn parse(bytes: &[u8]) -> Result<Quota, ProbeError> {
         }],
         reset_credit,
         extra_credits: None,
+    })
+}
+
+/// The threads read for the Today line: one page, newest first, from Codex's
+/// own index rather than its transcripts. Interactive sessions and `codex exec`
+/// runs count; sub-agents do not.
+const THREAD_PAGE: usize = 100;
+const ACTIVITY_REQUESTS: &str = concat!(
+    r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"tada","version":""#,
+    env!("CARGO_PKG_VERSION"),
+    r#""}}}"#,
+    "\n",
+    r#"{"method":"initialized"}"#,
+    "\n",
+    r#"{"id":2,"method":"thread/list","params":{"sortKey":"updated_at","limit":100,"#,
+    r#""useStateDbOnly":true,"sourceKinds":["cli","vscode","exec"]}}"#,
+    "\n",
+);
+
+/// A thread page carries each thread's preview text, so it can run to
+/// megabytes. A reply over this is not counted.
+pub const ACTIVITY_CAP: usize = 8 * 1024 * 1024;
+
+/// Looks at complete lines only, so a long reply is scanned once rather than
+/// again with every chunk that extends it.
+fn thread_reply_seen(bytes: &[u8]) -> bool {
+    let Some(end) = bytes.iter().rposition(|&b| b == b'\n') else {
+        return false;
+    };
+    reply_seen(&bytes[..end])
+}
+
+pub fn activity_spec(program: &Path, env: &ProbeEnv) -> ProbeSpec {
+    ProbeSpec {
+        program: program.to_path_buf(),
+        args: vec![OsString::from("app-server")],
+        env: vec![(OsString::from("HOME"), env.home.as_os_str().to_os_string())],
+        work_dir: env.work_dir.clone(),
+        input: ProbeInput::Interactive {
+            bytes: ACTIVITY_REQUESTS.as_bytes().to_vec(),
+            done: thread_reply_seen,
+        },
+        timeout: Duration::from_secs(10),
+    }
+}
+
+/// Threads updated in the 24 hours before `now`. A full page of them is
+/// `more`, since the next page may hold others.
+pub fn parse_activity(bytes: &[u8], now: i64) -> Option<Activity> {
+    let reply = limits_reply(bytes)?;
+    let result = reply.get("result")?;
+    let threads = result.get("data")?.as_array()?;
+    let since = now - 24 * 60 * 60;
+    let sessions = threads
+        .iter()
+        .filter(|thread| {
+            thread
+                .get("updatedAt")
+                .and_then(Value::as_i64)
+                .is_some_and(|at| at >= since)
+        })
+        .count();
+    let more = sessions >= THREAD_PAGE
+        && result
+            .get("nextCursor")
+            .is_some_and(|cursor| !cursor.is_null());
+    Some(Activity {
+        sessions: u32::try_from(sessions).ok()?,
+        more,
+        requests: None,
     })
 }
 
