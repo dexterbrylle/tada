@@ -139,25 +139,13 @@ fn reset_text_under_a_day_is_the_exact_local_time() {
     ] {
         assert_eq!(
             reset_text(&Reset::At(NOW + secs), NOW),
-            clock12(NOW + secs),
+            local(NOW + secs).hhmm,
             "{secs} s"
         );
     }
     for secs in [0, -100] {
         assert_eq!(reset_text(&Reset::At(NOW + secs), NOW), "now", "{secs} s");
     }
-}
-
-/// 12-hour clock text of the local time at `t`, from the local 24-hour clock.
-fn clock12(t: i64) -> String {
-    let l = local(t);
-    let (h, m) = l.hhmm.split_once(':').unwrap();
-    let h: u32 = h.parse().unwrap();
-    format!(
-        "{}:{m}{}",
-        (h + 11) % 12 + 1,
-        if h < 12 { "am" } else { "pm" }
-    )
 }
 
 #[test]

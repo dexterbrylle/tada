@@ -275,16 +275,6 @@ pub fn parse_claude_when(s: &str, now: i64) -> Option<i64> {
     best
 }
 
-/// A 24-hour clock reading as 12-hour text: "12:00am", "1:13am", "3:59pm".
-fn clock12(hour: u32, minute: u32) -> String {
-    let meridiem = if hour < 12 { "am" } else { "pm" };
-    let hour12 = match hour % 12 {
-        0 => 12,
-        h => h,
-    };
-    format!("{hour12}:{minute:02}{meridiem}")
-}
-
 pub fn reset_text(reset: &Reset, now: i64) -> String {
     match reset {
         Reset::Unknown => String::new(),
@@ -295,8 +285,7 @@ pub fn reset_text(reset: &Reset, now: i64) -> String {
                 return "now".to_string();
             }
             if diff < 86400 {
-                let (_, _, _, hour, minute, _, _) = local_fields(*at);
-                clock12(hour, minute)
+                hhmm(*at)
             } else {
                 let (_, month, day, _, _, _, weekday) = local_fields(*at);
                 format!(
@@ -569,21 +558,9 @@ mod tests {
         assert_eq!(parse_claude_when("Feb 29 at 12am (Asia/Manila)", now), None);
     }
 
-    #[test]
-    fn clock12_covers_the_day() {
-        assert_eq!(clock12(0, 0), "12:00am");
-        assert_eq!(clock12(1, 13), "1:13am");
-        assert_eq!(clock12(11, 59), "11:59am");
-        assert_eq!(clock12(12, 0), "12:00pm");
-        assert_eq!(clock12(12, 5), "12:05pm");
-        assert_eq!(clock12(13, 0), "1:00pm");
-        assert_eq!(clock12(15, 59), "3:59pm");
-        assert_eq!(clock12(23, 59), "11:59pm");
-    }
-
     fn local_clock(at: i64) -> String {
         let (_, _, _, hour, minute, _, _) = local_fields(at);
-        clock12(hour, minute)
+        format!("{hour:02}:{minute:02}")
     }
 
     #[test]

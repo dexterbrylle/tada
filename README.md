@@ -112,10 +112,10 @@ This reads everything once and prints it as text. The exit code is 0 if at least
 
 ```text
 Claude
-  5-hour   12% left  1h 20m
+  5-hour   12% left  22:29
   Week     41% left  Sat 19 Dec
 Codex
-  5-hour   63% left  3h 05m
+  5-hour   63% left  00:14
   Week     8% left  Sun 20 Dec
 DeepSeek
   $0.62 left

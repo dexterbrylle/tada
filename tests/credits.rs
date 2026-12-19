@@ -8,18 +8,6 @@ use common::*;
 
 const NOW: i64 = 1_797_170_400;
 
-/// 12-hour clock text of the local time at `t`, from the local 24-hour clock.
-fn clock12(t: i64) -> String {
-    let l = local(t);
-    let (h, m) = l.hhmm.split_once(':').unwrap();
-    let h: u32 = h.parse().unwrap();
-    format!(
-        "{}:{m}{}",
-        (h + 11) % 12 + 1,
-        if h < 12 { "am" } else { "pm" }
-    )
-}
-
 fn c(remaining_cents: u32, limit_cents: Option<u32>, available: bool, kind: CreditKind) -> Credits {
     Credits {
         remaining_cents,
@@ -229,7 +217,7 @@ fn a_caption_is_the_reset_when_there_is_one() {
         credits.resets = at_reset(2 * 3600 + 51 * 60);
         assert_eq!(
             gauge_caption(&row_with(Vendor::Moonshot, credits), NOW),
-            clock12(NOW + 2 * 3600 + 51 * 60)
+            local(NOW + 2 * 3600 + 51 * 60).hhmm
         );
     }
     let mut credits = c(3150, Some(5000), true, CreditKind::UsageCredits);

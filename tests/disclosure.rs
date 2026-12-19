@@ -6,18 +6,6 @@ use common::*;
 
 const NOW: i64 = 1_797_170_400;
 
-/// 12-hour clock text of the local time at `t`, from the local 24-hour clock.
-fn clock12(t: i64) -> String {
-    let l = local(t);
-    let (h, m) = l.hhmm.split_once(':').unwrap();
-    let h: u32 = h.parse().unwrap();
-    format!(
-        "{}:{m}{}",
-        (h + 11) % 12 + 1,
-        if h < 12 { "am" } else { "pm" }
-    )
-}
-
 fn disclosures() -> impl Iterator<Item = Disclosure> {
     [Disclosure::Collapsed, Disclosure::All]
         .into_iter()
@@ -301,11 +289,11 @@ fn caption_is_the_reset_of_the_limiting_window() {
     // All under a day away: the exact local clock time.
     assert_eq!(
         caption(one(five(50, Reset::At(NOW + 2 * 3600 + 51 * 60)))),
-        clock12(NOW + 2 * 3600 + 51 * 60)
+        local(NOW + 2 * 3600 + 51 * 60).hhmm
     );
     assert_eq!(
         caption(one(five(50, Reset::At(NOW + 7 * 60)))),
-        clock12(NOW + 7 * 60)
+        local(NOW + 7 * 60).hhmm
     );
     assert_eq!(caption(one(five(0, Reset::At(NOW - 5)))), "now");
     assert_eq!(
@@ -320,5 +308,5 @@ fn caption_is_the_reset_of_the_limiting_window() {
         ]),
         pool(vec![five(90, Reset::At(NOW + 3600))]),
     ]);
-    assert_eq!(caption(q), clock12(NOW + 3600));
+    assert_eq!(caption(q), local(NOW + 3600).hhmm);
 }
