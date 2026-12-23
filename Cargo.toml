@@ -48,14 +48,17 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSImageRep",
     "NSMenu",
     "NSMenuItem",
+    "NSPanel",
     "NSRunningApplication",
     "NSResponder",
     "NSStatusBar",
     "NSStatusBarButton",
+    "NSScreen",
     "NSStatusItem",
     "NSStringDrawing",
     "NSTrackingArea",
     "NSView",
+    "NSWindow",
     "NSWorkspace",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
@@ -83,8 +86,9 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
 ] }
 objc2-service-management = { version = "0.3.2", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
 block2 = "0.6.2"
-serde = "1"
-serde_json = "1"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
 
 [profile.release]
 opt-level = "z"

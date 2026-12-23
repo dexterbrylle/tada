@@ -3,15 +3,14 @@
 //! entry and the URL differ.
 
 use std::ffi::OsString;
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::Value;
 
-use crate::model::ProbeError;
+use crate::model::{ProbeError, Vendor};
 use crate::probe::{ProbeEnv, ProbeInput, ProbeSpec};
 
 pub const COMMAND_KEY_NOTICE: &str = "Key is stored by a command, not supported";
@@ -134,137 +133,75 @@ fn check_key(vendor: &str, key: &str) -> Result<(), ProbeError> {
     Ok(())
 }
 
+/// Borrow just the two supported entries while validating the whole file.
+/// Detection needs only their shapes. Read the current key immediately
+/// before its request, so a logout during a long CLI probe takes effect.
+#[derive(Default, Deserialize)]
+struct PiAuth<'a> {
+    #[serde(borrow)]
+    deepseek: Option<&'a RawValue>,
+    #[serde(borrow)]
+    moonshotai: Option<&'a RawValue>,
+}
+
+impl<'a> PiAuth<'a> {
+    fn parse(bytes: &'a [u8]) -> Result<Self, serde_json::Error> {
+        // Serde also accepts positional arrays for structs. Only a named
+        // object may associate credentials with a provider.
+        if !super::starts_object(bytes) {
+            serde_json::from_slice::<serde::de::IgnoredAny>(bytes)?;
+            return Ok(Self::default());
+        }
+        serde_json::from_slice(bytes)
+    }
+
+    fn object(&self, provider: &str) -> Option<&'a str> {
+        let raw = match provider {
+            "deepseek" => self.deepseek?,
+            "moonshotai" => self.moonshotai?,
+            _ => return None,
+        };
+        raw.get().starts_with('{').then(|| raw.get())
+    }
+
+    fn key(&self, provider: &str) -> Option<String> {
+        #[derive(Deserialize)]
+        struct Entry {
+            key: String,
+        }
+        let entry: Entry = serde_json::from_str(self.object(provider)?).ok()?;
+        Some(entry.key)
+    }
+}
+
+fn read_auth(home: &Path) -> std::io::Result<Vec<u8>> {
+    super::read_state_file(&home.join(".pi/agent/auth.json"))
+}
+
+/// Missing means logged out. A read or parse error may just be Pi rewriting
+/// the file, so leave the previously detected providers alone.
+pub(crate) fn providers(home: &Path) -> Option<[(Vendor, bool); 2]> {
+    let contents = read_auth(home);
+    let auth = match contents.as_deref() {
+        Ok(bytes) => PiAuth::parse(bytes).ok()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PiAuth::default(),
+        Err(_) => return None,
+    };
+    Some([
+        (Vendor::DeepSeek, auth.object("deepseek").is_some()),
+        (Vendor::Moonshot, auth.object("moonshotai").is_some()),
+    ])
+}
+
 fn read_key(home: &Path, vendor: &str, provider: &str) -> Result<String, ProbeError> {
-    let path = home.join(".pi/agent/auth.json");
     let bytes =
-        std::fs::read(&path).map_err(|_| failed(format!("no {vendor} key in Pi's auth.json")))?;
-    let entry =
-        pi_entry(&bytes, provider).map_err(|_| failed("Pi's auth.json is not readable".into()))?;
-    let key = entry
-        .and_then(|entry| entry.key)
+        read_auth(home).map_err(|_| failed(format!("no {vendor} key in Pi's auth.json")))?;
+    let key = PiAuth::parse(&bytes)
+        .map_err(|_| failed("Pi's auth.json is not readable".into()))?
+        .key(provider)
         .ok_or_else(|| failed(format!("no {vendor} key in Pi's auth.json")))?;
     check_key(vendor, &key)?;
     Ok(key)
-}
-
-/// One Pi auth entry, as far as Tada needs it: whether the provider's value is
-/// an object and its `key`.
-#[derive(Default)]
-pub struct PiEntry {
-    pub is_object: bool,
-    pub key: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for PiEntry {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(EntryVisitor)
-    }
-}
-
-struct EntryVisitor;
-
-impl<'de> Visitor<'de> for EntryVisitor {
-    type Value = PiEntry;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("a Pi auth entry")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<PiEntry, A::Error> {
-        let mut key = None;
-        while let Some(name) = map.next_key::<String>()? {
-            if name == "key" {
-                key = match map.next_value::<Value>()? {
-                    Value::String(text) => Some(text),
-                    _ => None,
-                };
-            } else {
-                // A login or any other field is skipped, not kept.
-                map.next_value::<IgnoredAny>()?;
-            }
-        }
-        Ok(PiEntry {
-            is_object: true,
-            key,
-        })
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<PiEntry, A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(PiEntry::default())
-    }
-
-    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<PiEntry, E> {
-        Ok(PiEntry::default())
-    }
-
-    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<PiEntry, E> {
-        Ok(PiEntry::default())
-    }
-
-    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<PiEntry, E> {
-        Ok(PiEntry::default())
-    }
-
-    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<PiEntry, E> {
-        Ok(PiEntry::default())
-    }
-
-    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<PiEntry, E> {
-        Ok(PiEntry::default())
-    }
-
-    fn visit_unit<E: serde::de::Error>(self) -> Result<PiEntry, E> {
-        Ok(PiEntry::default())
-    }
-}
-
-/// Reads the wanted provider's entry from Pi's auth.json bytes. The entries of
-/// every other provider, and every field of the wanted one but `key`, are
-/// skipped as they are read, so other vendors' OAuth logins are never copied
-/// into memory.
-pub fn pi_entry(bytes: &[u8], provider: &str) -> Result<Option<PiEntry>, serde_json::Error> {
-    // Only an object holds entries, but any other value must still be valid:
-    // a broken file stays an error.
-    let first = bytes.iter().find(|byte| !byte.is_ascii_whitespace());
-    if first.copied() != Some(b'{') {
-        serde_json::from_slice::<IgnoredAny>(bytes)?;
-        return Ok(None);
-    }
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let entry = AuthReader(provider).deserialize(&mut deserializer)?;
-    deserializer.end()?;
-    Ok(entry)
-}
-
-struct AuthReader<'a>(&'a str);
-
-impl<'de> DeserializeSeed<'de> for AuthReader<'_> {
-    type Value = Option<PiEntry>;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_map(self)
-    }
-}
-
-impl<'de> Visitor<'de> for AuthReader<'_> {
-    type Value = Option<PiEntry>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("Pi's auth.json")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut entry = None;
-        while let Some(name) = map.next_key::<String>()? {
-            if name == self.0 {
-                entry = Some(map.next_value::<PiEntry>()?);
-            } else {
-                map.next_value::<IgnoredAny>()?;
-            }
-        }
-        Ok(entry)
-    }
 }
 
 /// The balance call for one vendor. `provider` is the entry in Pi's auth.json;
@@ -381,29 +318,34 @@ mod tests {
                 "extra": {"list": [true, null]}},
             "moonshotai": [{"key": "sk-in-array"}, 7]
         }"#;
-        let entry = pi_entry(body, "deepseek")
-            .unwrap()
-            .expect("the deepseek entry");
-        assert!(entry.is_object);
-        assert_eq!(entry.key.as_deref(), Some("sk-wanted"));
-        assert!(pi_entry(body, "absent").unwrap().is_none());
-
-        let array = pi_entry(br#"{"deepseek": ["sk-wanted"]}"#, "deepseek")
-            .unwrap()
-            .expect("the entry is still seen");
-        assert!(!array.is_object && array.key.is_none());
+        let auth = PiAuth::parse(body).unwrap();
+        assert_eq!(auth.key("deepseek").as_deref(), Some("sk-wanted"));
+        assert!(auth.object("absent").is_none());
+        assert!(auth.object("moonshotai").is_none());
+        assert!(auth.key("openai-codex").is_none());
     }
 
     #[test]
     fn a_break_after_the_wanted_entry_is_an_error() {
-        assert!(pi_entry(
-            br#"{"deepseek": {"key": "sk-wanted"}, "other": {"#,
-            "deepseek"
-        )
-        .is_err());
-        assert!(pi_entry(br#"{"deepseek": {"key": "sk-wanted"}}"#, "deepseek").is_ok());
-        assert!(pi_entry(b"not json", "deepseek").is_err());
-        assert!(pi_entry(b"[]", "deepseek").unwrap().is_none());
+        assert!(PiAuth::parse(br#"{"deepseek": {"key": "sk-wanted"}, "other": {"#).is_err());
+        assert!(PiAuth::parse(br#"{"deepseek": {"key": "sk-wanted"}}"#).is_ok());
+        assert!(PiAuth::parse(b"not json").is_err());
+        assert!(PiAuth::parse(b"[]").unwrap().object("deepseek").is_none());
+    }
+
+    #[test]
+    fn positional_or_ambiguous_credentials_are_never_sent() {
+        for bytes in [
+            r#"[{"key":"wrong"},{"key":"wrong"}]"#,
+            r#"{"deepseek":["wrong"]}"#,
+            r#"{"deepseek":{"key":"one","key":"two"}}"#,
+            r#"{"deepseek":{"key":"one"},"deepseek":{"key":"two"}}"#,
+        ] {
+            assert!(PiAuth::parse(bytes.as_bytes())
+                .ok()
+                .and_then(|auth| auth.key("deepseek"))
+                .is_none());
+        }
     }
 
     #[test]

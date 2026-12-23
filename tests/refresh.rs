@@ -303,6 +303,13 @@ fn pi_keys_are_checked_again_at_every_refresh() {
     refresh(&mut r, Trigger::Timer, &mut rows);
     assert_eq!(vendors(&rows), all);
 
+    // Redetecting CLIs manually must also preserve the Pi rows during a rewrite.
+    for _ in 0..2 {
+        refresh(&mut r, Trigger::Manual, &mut rows);
+        assert_eq!(vendors(&rows), all);
+        assert!(rows[1..].iter().all(|row| row.error.is_some()));
+    }
+
     fs::remove_file(f.h.path().join(AUTH)).unwrap();
     refresh(&mut r, Trigger::Wake, &mut rows);
     assert_eq!(vendors(&rows), [Vendor::Claude]);

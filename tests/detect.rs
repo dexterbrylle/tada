@@ -141,3 +141,36 @@ fn search_folders() {
     want.sort();
     assert_eq!(got, want);
 }
+
+#[test]
+fn pi_refuses_oversized_files_and_non_regular_inputs() {
+    let h = TempHome::new("pi-bounds");
+    let path = h.file(AUTH, r#"{"deepseek":{"key":"!disabled"}}"#);
+    let mut previous = look(&h, &[]).0;
+    assert_eq!(previous.len(), 1);
+    let env = ai_quota::probe::ProbeEnv {
+        home: h.path().into(),
+        work_dir: h.path().join("work"),
+    };
+    let check_unreadable = || {
+        assert!(look(&h, &[]).0.is_empty());
+        assert!(matches!(
+            ai_quota::vendors::deepseek::spec(h.path(), &env),
+            Err(ai_quota::model::ProbeError::Failed(_))
+        ));
+    };
+
+    // Syntactically valid, one byte over the limit.
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let padding = 16 * 1024 * 1024 + 1 - file.metadata().unwrap().len() as usize;
+    file.write_all(&vec![b' '; padding]).unwrap();
+    drop(file);
+    check_unreadable();
+    assert!(!ai_quota::detect::recheck_pi(h.path(), &mut previous));
+    assert_eq!(previous.len(), 1);
+
+    std::fs::remove_file(&path).unwrap();
+    assert!(std::process::Command::new("/usr/bin/mkfifo").arg(path).status().unwrap().success());
+    check_unreadable();
+}

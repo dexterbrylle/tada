@@ -8,6 +8,18 @@ use common::*;
 
 const NOW: i64 = 1_797_170_400;
 
+/// 12-hour clock text of the local time at `t`, from the local 24-hour clock.
+fn clock12(t: i64) -> String {
+    let l = local(t);
+    let (h, m) = l.hhmm.split_once(':').unwrap();
+    let h: u32 = h.parse().unwrap();
+    format!(
+        "{}:{m}{}",
+        (h + 11) % 12 + 1,
+        if h < 12 { "am" } else { "pm" }
+    )
+}
+
 fn c(remaining_cents: u32, limit_cents: Option<u32>, available: bool, kind: CreditKind) -> Credits {
     Credits {
         remaining_cents,
@@ -20,14 +32,22 @@ fn c(remaining_cents: u32, limit_cents: Option<u32>, available: bool, kind: Cred
 }
 
 fn capped(remaining_cents: u32, limit_cents: u32) -> Credits {
-    c(remaining_cents, Some(limit_cents), true, CreditKind::UsageCredits)
+    c(
+        remaining_cents,
+        Some(limit_cents),
+        true,
+        CreditKind::UsageCredits,
+    )
 }
 
 #[test]
 fn credits_pct_is_none_without_a_limit() {
     assert_eq!(credits_pct(&Credits::prepaid_usd(1234, true)), None);
     assert_eq!(credits_pct(&c(0, None, true, CreditKind::Prepaid)), None);
-    assert_eq!(credits_pct(&c(u32::MAX, None, true, CreditKind::ApiCredits)), None);
+    assert_eq!(
+        credits_pct(&c(u32::MAX, None, true, CreditKind::ApiCredits)),
+        None
+    );
 }
 
 #[test]
@@ -41,11 +61,11 @@ fn credits_pct_is_remaining_over_limit_rounded_into_1_to_100() {
         (3150, 5000, 63),
         (100, 800, 13),
         (12, 100, 12),
-        (1, 200, 1),          // 0.5% rounds up, then the floor keeps it at 1
-        (3, 200, 2),          // 1.5%
+        (1, 200, 1), // 0.5% rounds up, then the floor keeps it at 1
+        (3, 200, 2), // 1.5%
         (1, 3, 33),
         (2, 3, 67),
-        (5, 0, 100),          // a zero limit with something left
+        (5, 0, 100), // a zero limit with something left
         (0, 0, 0),
         (u32::MAX, u32::MAX, 100),
         (u32::MAX, 1, 100),
@@ -62,15 +82,30 @@ fn credits_pct_is_remaining_over_limit_rounded_into_1_to_100() {
 #[test]
 fn a_capped_credit_with_nothing_left_is_used_up_but_not_low() {
     assert!(!is_low_credits(&capped(0, 5000)));
-    assert!(is_low_credits(&c(0, Some(5000), false, CreditKind::Prepaid)));
+    assert!(is_low_credits(&c(
+        0,
+        Some(5000),
+        false,
+        CreditKind::Prepaid
+    )));
     // Uncapped at zero is still something to act on.
     assert!(is_low_credits(&Credits::prepaid_usd(0, true)));
 }
 
 #[test]
 fn ninety_nine_cents_is_low_and_a_hundred_is_not() {
-    for (cents, want) in [(99, true), (100, false), (1, true), (0, true), (u32::MAX, false)] {
-        assert_eq!(is_low_credits(&Credits::prepaid_usd(cents, true)), want, "{cents}");
+    for (cents, want) in [
+        (99, true),
+        (100, false),
+        (1, true),
+        (0, true),
+        (u32::MAX, false),
+    ] {
+        assert_eq!(
+            is_low_credits(&Credits::prepaid_usd(cents, true)),
+            want,
+            "{cents}"
+        );
         assert_eq!(
             is_low_credits(&c(cents, None, true, CreditKind::ApiCredits)),
             want,
@@ -93,7 +128,7 @@ fn fourteen_percent_is_low_and_fifteen_is_not() {
         (140, 1000, true),
         (150, 1000, false),
         (14, 100, true),
-        (15, 100, true), // fifteen cents is also under a dollar
+        (15, 100, true),        // fifteen cents is also under a dollar
         (100, 1_000_000, true), // rounded to 1%, not excused by the cents
         (100, 100, false),
     ] {
@@ -107,9 +142,24 @@ fn fourteen_percent_is_low_and_fifteen_is_not() {
 
 #[test]
 fn an_unavailable_credit_is_low_whatever_else_is_true() {
-    assert!(is_low_credits(&c(5000, Some(5000), false, CreditKind::UsageCredits)));
-    assert!(is_low_credits(&c(0, Some(5000), false, CreditKind::UsageCredits)));
-    assert!(is_low_credits(&c(u32::MAX, None, false, CreditKind::Prepaid)));
+    assert!(is_low_credits(&c(
+        5000,
+        Some(5000),
+        false,
+        CreditKind::UsageCredits
+    )));
+    assert!(is_low_credits(&c(
+        0,
+        Some(5000),
+        false,
+        CreditKind::UsageCredits
+    )));
+    assert!(is_low_credits(&c(
+        u32::MAX,
+        None,
+        false,
+        CreditKind::Prepaid
+    )));
 }
 
 #[test]
@@ -133,7 +183,11 @@ fn money_text_keeps_two_decimals() {
 
 #[test]
 fn credits_note_names_the_kind_and_the_limit() {
-    for kind in [CreditKind::Prepaid, CreditKind::ApiCredits, CreditKind::UsageCredits] {
+    for kind in [
+        CreditKind::Prepaid,
+        CreditKind::ApiCredits,
+        CreditKind::UsageCredits,
+    ] {
         let lead = match kind {
             CreditKind::Prepaid => "Prepaid",
             CreditKind::ApiCredits => "API credits",
@@ -142,12 +196,21 @@ fn credits_note_names_the_kind_and_the_limit() {
         let unused = c(1420, None, true, kind);
         assert_eq!(credits_note(&unused), format!("{lead}: $14.20 left"));
         let limited = c(1420, Some(5000), true, kind);
-        assert_eq!(credits_note(&limited), format!("{lead}: $14.20 / $50.00 left"));
+        assert_eq!(
+            credits_note(&limited),
+            format!("{lead}: $14.20 / $50.00 left")
+        );
     }
     let cny = c(1420, Some(5000), true, CreditKind::UsageCredits);
-    let cny = Credits { currency: Currency::Cny, ..cny };
+    let cny = Credits {
+        currency: Currency::Cny,
+        ..cny
+    };
     assert_eq!(credits_note(&cny), "Usage credits: ¥14.20 / ¥50.00 left");
-    assert_eq!(credits_note(&Credits::prepaid_usd(0, true)), "Prepaid: $0.00 left");
+    assert_eq!(
+        credits_note(&Credits::prepaid_usd(0, true)),
+        "Prepaid: $0.00 left"
+    );
 }
 
 fn row_with(vendor: Vendor, credits: Credits) -> Row {
@@ -157,12 +220,16 @@ fn row_with(vendor: Vendor, credits: Credits) -> Row {
 #[test]
 fn a_caption_is_the_reset_when_there_is_one() {
     let at_reset = |seconds| Reset::At(NOW + seconds);
-    for kind in [CreditKind::Prepaid, CreditKind::ApiCredits, CreditKind::UsageCredits] {
+    for kind in [
+        CreditKind::Prepaid,
+        CreditKind::ApiCredits,
+        CreditKind::UsageCredits,
+    ] {
         let mut credits = c(1420, None, true, kind);
         credits.resets = at_reset(2 * 3600 + 51 * 60);
         assert_eq!(
             gauge_caption(&row_with(Vendor::Moonshot, credits), NOW),
-            "2h 51m"
+            clock12(NOW + 2 * 3600 + 51 * 60)
         );
     }
     let mut credits = c(3150, Some(5000), true, CreditKind::UsageCredits);

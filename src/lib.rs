@@ -3,6 +3,7 @@ pub mod detect;
 pub mod icon;
 pub mod menu;
 pub mod model;
+pub mod notify;
 pub mod palette;
 pub mod print;
 pub mod probe;

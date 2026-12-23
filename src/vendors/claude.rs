@@ -1,12 +1,8 @@
 use std::ffi::OsString;
-use std::fmt;
-use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 
-use serde::de::{IgnoredAny, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer};
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{value::RawValue, Value};
 
 use crate::model::{Label, Pool, ProbeError, Quota, Reset, Window};
 use crate::probe::{ProbeEnv, ProbeInput, ProbeSpec, TIMEOUT};
@@ -19,84 +15,34 @@ pub const NOT_FREE: &str =
 
 // The CLI saves this next to account details, so only the timestamp is taken.
 const STATE_FILE: &str = ".claude.json";
-const USAGE_CACHE: &str = "cachedUsageUtilization";
-const FETCHED_AT_MS: &str = "fetchedAtMs";
-const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
 const FRESH_SECS: i64 = 15 * 60;
 
-struct FetchTime(Option<f64>);
-
-impl<'de> Deserialize<'de> for FetchTime {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(FetchTimeVisitor)
-    }
+#[derive(Deserialize)]
+struct ClaudeState<'a> {
+    #[serde(borrow, rename = "cachedUsageUtilization")]
+    cache: &'a RawValue,
 }
 
-struct FetchTimeVisitor;
-
-impl<'de> Visitor<'de> for FetchTimeVisitor {
-    type Value = FetchTime;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("a JSON object")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<FetchTime, A::Error> {
-        let mut fetched = None;
-        while let Some(key) = map.next_key::<String>()? {
-            if key == USAGE_CACHE {
-                fetched = map.next_value::<UsageCache>()?.0;
-            } else {
-                // Account details and every other value are skipped, not kept.
-                map.next_value::<IgnoredAny>()?;
-            }
-        }
-        Ok(FetchTime(fetched))
-    }
+#[derive(Deserialize)]
+struct UsageCache {
+    #[serde(rename = "fetchedAtMs")]
+    fetched_at_ms: f64,
 }
 
-struct UsageCache(Option<f64>);
-
-impl<'de> Deserialize<'de> for UsageCache {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(UsageCacheVisitor)
-    }
-}
-
-struct UsageCacheVisitor;
-
-impl<'de> Visitor<'de> for UsageCacheVisitor {
-    type Value = UsageCache;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("a JSON object")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<UsageCache, A::Error> {
-        let mut fetched = None;
-        while let Some(key) = map.next_key::<String>()? {
-            if key == FETCHED_AT_MS {
-                fetched = map.next_value::<Option<f64>>()?;
-            } else {
-                map.next_value::<IgnoredAny>()?;
-            }
-        }
-        Ok(UsageCache(fetched))
-    }
-}
-
-/// Reads only the saved fetch time. Any problem gives None, and the caller then
-/// keeps today's behaviour: the reading is treated as current. The error text
-/// is dropped so no part of the file can reach a log or an error.
+/// Ignore unrelated account fields and discard parse errors without logging
+/// file contents. Both levels must be named objects, never positional arrays.
 fn fetched_at_ms(home: &Path) -> Option<f64> {
-    let file = File::open(home.join(STATE_FILE)).ok()?;
-    if file.metadata().ok()?.len() > MAX_STATE_BYTES {
+    let bytes = super::read_state_file(&home.join(STATE_FILE)).ok()?;
+    if !super::starts_object(&bytes) {
         return None;
     }
-    let mut deserializer = serde_json::Deserializer::from_reader(BufReader::new(file));
-    let FetchTime(fetched) = FetchTime::deserialize(&mut deserializer).ok()?;
-    deserializer.end().ok()?;
-    fetched
+    let state: ClaudeState = serde_json::from_slice(&bytes).ok()?;
+    let cache = state.cache.get();
+    if !cache.starts_with('{') {
+        return None;
+    }
+    let usage: UsageCache = serde_json::from_str(cache).ok()?;
+    Some(usage.fetched_at_ms)
 }
 
 /// The check exists because `claude -p /usage` without a network exits 0 and
@@ -601,6 +547,27 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "release timing of the saved timestamp read"]
+    fn saved_time_benchmark() {
+        let home = temp_home("saved-time-bench");
+        let padding = "x".repeat(4 * 1024 * 1024);
+        let ms = (NOW - 60) * 1000;
+        save_state(
+            &home,
+            &format!(r#"{{"other":"{padding}","cachedUsageUtilization":{{"fetchedAtMs":{ms}}}}}"#),
+        );
+        let mut samples = Vec::new();
+        for _ in 0..31 {
+            let start = std::time::Instant::now();
+            assert_eq!(read_at(&home, NOW), Ok(NOW - 60));
+            samples.push(start.elapsed());
+        }
+        samples.sort_unstable();
+        println!("Claude timestamp, 4 MiB  {:?}", samples[15]);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn a_missing_state_file_keeps_the_reading_current() {
         let home = temp_home("missing");
         assert_eq!(read_at(&home, NOW), Ok(NOW));
@@ -625,6 +592,12 @@ mod tests {
             ("broken", r#"{"cachedUsageUtilization":"#.to_string()),
             ("zero", state_with(0)),
             ("nested", nested),
+            ("array-root", r#"[{"fetchedAtMs":1000}]"#.to_string()),
+            (
+                "array-cache",
+                r#"{"cachedUsageUtilization":[1000]}"#.to_string(),
+            ),
+            ("trailing-data", format!("{} invalid", state_with(1000))),
         ] {
             let home = temp_home(tag);
             save_state(&home, &body);

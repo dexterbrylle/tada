@@ -33,21 +33,23 @@ fn is_reply_to_limits(value: &Value) -> bool {
             || value.get("error").is_some_and(|error| !error.is_null()))
 }
 
-/// True once a JSON line carrying the reply to id 2 is complete in the output.
-fn reply_seen(bytes: &[u8]) -> bool {
+fn limits_reply(bytes: &[u8]) -> Option<Value> {
     String::from_utf8_lossy(bytes)
         .lines()
+        // Most notifications have no id. An escaped field name may still
+        // decode to "id", so let the JSON parser decide in that case.
+        .filter(|line| line.contains("\"id\"") || line.contains('\\'))
         .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
-        .any(|value| is_reply_to_limits(&value))
+        .find(is_reply_to_limits)
+}
+
+fn reply_seen(bytes: &[u8]) -> bool {
+    limits_reply(bytes).is_some()
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Quota, ProbeError> {
-    let text = String::from_utf8_lossy(bytes);
-    let reply = text
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
-        .find(is_reply_to_limits)
-        .ok_or_else(|| failed("Codex did not answer the limits request"))?;
+    let reply =
+        limits_reply(bytes).ok_or_else(|| failed("Codex did not answer the limits request"))?;
 
     if let Some(error) = reply.get("error").filter(|error| !error.is_null()) {
         let message = error
@@ -122,7 +124,7 @@ pub fn parse(bytes: &[u8]) -> Result<Quota, ProbeError> {
     }
 
     let reset_credit = result.get("rateLimitResetCredits").and_then(|credits| {
-        let count = credits.get("availableCount").and_then(Value::as_u64)? as u32;
+        let count = u32::try_from(credits.get("availableCount")?.as_u64()?).ok()?;
         if count == 0 {
             return None;
         }
@@ -220,6 +222,19 @@ mod tests {
     }
 
     #[test]
+    fn a_large_reset_count_does_not_wrap() {
+        let text = include_str!("../../tests/fixtures/codex.jsonl")
+            .replace(r#""availableCount":1"#, r#""availableCount":4294967297"#);
+        assert!(matches!(
+            parse(text.as_bytes()),
+            Ok(Quota::Pools {
+                reset_credit: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn an_api_key_has_no_plan_limits() {
         assert_eq!(
             parse(&fixture("codex-api-key.jsonl")).unwrap(),
@@ -287,6 +302,7 @@ mod tests {
     #[test]
     fn only_a_response_to_id_two_is_a_reply() {
         assert!(reply_seen(br#"{"id":2,"result":{}}"#));
+        assert!(reply_seen(br#"{"i\u0064":2,"result":{}}"#));
         assert!(reply_seen(br#"{"id":2,"error":{"message":"x"}}"#));
         assert!(!reply_seen(
             br#"{"id":2,"method":"account/rateLimits/read","result":{}}"#
